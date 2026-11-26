@@ -34,9 +34,9 @@
       <div class="personal-info-codex-option">
         <label class="personal-info-codex-toggle" for="loginCodexAfterChange">
           <input id="loginCodexAfterChange" type="checkbox" name="login_codex_after_change" aria-describedby="loginCodexAfterChangeHelp loginCodexAfterChangeAvailability"{% if not codex_live_session_supported %} disabled{% endif %}>
-          <span>Sau khi đổi thành công, đăng nhập Codex ngay trong cùng phiên trình duyệt</span>
+          <span>Sau khi đổi thành công, đăng nhập Codex ngay trong cùng phiên trình duyệt (trước khi đăng xuất tất cả phiên)</span>
         </label>
-        <p id="loginCodexAfterChangeHelp" class="personal-info-codex-help">Chỉ chạy cho tài khoản đổi thành công. Có thể cần thêm email OTP, xác minh SMS/thuê số và proxy; các bước này có thể tốn lượt OTP, phí dịch vụ hoặc hạn mức proxy.</p>
+        <p id="loginCodexAfterChangeHelp" class="personal-info-codex-help">Chỉ chạy cho tài khoản đổi thành công. Với 2FA, Codex chạy sau khi lưu khóa mới và trước khi đăng xuất tất cả phiên. Có thể cần thêm email OTP, xác minh SMS/thuê số và proxy; các bước này có thể tốn lượt OTP, phí dịch vụ hoặc hạn mức proxy.</p>
         <p id="loginCodexAfterChangeAvailability" class="personal-info-codex-help"{% if codex_live_session_supported %} hidden{% endif %}>Tùy chọn này chỉ khả dụng khi phiên trình duyệt được giữ đến khi Codex hoàn tất.</p>
       </div>
       <section class="personal-info-workspace" data-personal-panel="email" role="tabpanel">
@@ -70,7 +70,7 @@
             <p class="personal-info-kicker">KHÓA XÁC THỰC</p>
             <h2>Tạo khóa 2FA mới</h2>
           </div>
-          <span class="personal-info-form-state">Tắt → Đăng ký → Bật</span>
+          <span class="personal-info-form-state">Đổi 2FA → Xóa passkey → Đăng xuất</span>
         </div>
         <div class="personal-info-twofa-layout">
           <label class="personal-info-field personal-info-field-wide">
@@ -80,7 +80,9 @@
           <div class="personal-info-sequence" aria-label="Trạng thái quy trình 2FA">
             <div><span>01</span><p>Đăng nhập bằng khóa cũ</p></div>
             <div><span>02</span><p>Tắt MFA hiện tại</p></div>
-            <div><span>03</span><p>Đăng ký và lưu khóa mới</p></div>
+            <div><span>03</span><p>Đăng ký và lưu khóa mới; chạy Codex nếu được chọn</p></div>
+            <div><span>04</span><p>Xóa passkey và xác nhận đăng xuất tất cả phiên</p></div>
+            <div><span>05</span><p>Chỉ xuất tài khoản khi mọi bước bảo mật hoàn tất</p></div>
           </div>
         </div>
         <div class="personal-info-actionbar">

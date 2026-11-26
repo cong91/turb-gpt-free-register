@@ -125,13 +125,13 @@ def _check_registration_plan_with_retry(
         return plan_result
 
     delay = _registration_plan_recheck_delay()
-    retry_mode = "复用当前 browser session 重试" if browser_transport is not None else "切换网络重试"
+    retry_mode = "thử lại bằng phiên trình duyệt hiện tại" if browser_transport is not None else "thử lại qua mạng khác"
     logger.warning(
-        "[Plan][Codex] 套餐查询临时失败，第 1/2 次，%.1fs 后%s：%s: %s",
+        "[Plan][Codex] Tra cứu gói tạm thời thất bại，lần 1/2，%.1fs sau sẽ %s：%s: %s",
         delay,
         retry_mode,
         email,
-        plan_result.get("error") or "未知错误",
+        plan_result.get("error") or "lỗi không xác định",
     )
     if delay > 0:
         time.sleep(delay)
@@ -176,14 +176,14 @@ def run_registration_auto_codex(
     if not (auto_plan_enabled or auto_free_codex_enabled or auto_pay153_enabled or generic_codex_enabled):
         return {
             "plan": None,
-            "pay153": _skipped_codex("注册后套餐查询、PAY.153 和 Codex 自动流程均已关闭"),
-            "codex": _skipped_codex("注册后套餐查询和 Codex 自动流程均已关闭"),
+            "pay153": _skipped_codex("Đã tắt kiểm tra gói, PAY.153 và Codex tự động sau đăng ký"),
+            "codex": _skipped_codex("Đã tắt kiểm tra gói và Codex tự động sau đăng ký"),
         }
 
     twofa_state = str(twofa_status or "").strip().lower()
     twofa_required = auto_plan_enabled or auto_free_codex_enabled or generic_codex_enabled
     if twofa_state != "active" and twofa_required:
-        message = f"2FA 尚未 active（当前状态={twofa_state or 'unknown'}），禁止查询套餐和启动 Codex"
+        message = f"2FA chưa active (trạng thái hiện tại={twofa_state or 'unknown'}), không được kiểm tra gói hoặc khởi động Codex"
         logger.error("[Plan][Codex] %s: account_id=%s email=%s", message, account_id, email)
         return {
             "plan": None,
@@ -193,11 +193,11 @@ def run_registration_auto_codex(
 
     account_id = int(account_id)
     if not db.claim_account_plan_check(acc_id=account_id, trigger="registration_auto"):
-        message = "账号套餐查询已被其它任务占用，注册后串行流程终止"
+        message = "Tác vụ khác đang kiểm tra gói tài khoản, dừng luồng tuần tự sau đăng ký"
         logger.warning("[Plan][Codex] %s: account_id=%s email=%s", message, account_id, email)
         return {"plan": None, "pay153": _failed_codex(message), "codex": _failed_codex(message)}
     if not db.mark_account_plan_check_running(account_id):
-        message = "账号套餐查询无法进入执行状态，注册后串行流程终止"
+        message = "Không thể chuyển kiểm tra gói tài khoản sang trạng thái thực thi, dừng luồng tuần tự sau đăng ký"
         logger.warning("[Plan][Codex] %s: account_id=%s email=%s", message, account_id, email)
         return {"plan": None, "pay153": _failed_codex(message), "codex": _failed_codex(message)}
 
@@ -216,7 +216,7 @@ def run_registration_auto_codex(
     db.update_account_plan_check(acc_id=account_id, result=plan_result)
 
     if not bool(plan_result.get("ok")):
-        message = f"套餐查询失败，未启动同浏览器 Codex: {plan_result.get('error') or '未知错误'}"
+        message = f"Kiểm tra gói thất bại, chưa khởi động Codex dùng cùng trình duyệt: {plan_result.get('error') or 'lỗi không xác định'}"
         logger.warning("[Plan][Codex] %s: %s", email, message)
         return {"plan": plan_result, "pay153": _failed_codex(message), "codex": _failed_codex(message)}
 
@@ -234,25 +234,25 @@ def run_registration_auto_codex(
     plan = str(plan_result.get("current_plan_type") or "").strip().lower()
     if auto_free_codex_enabled:
         if plan != "free":
-            message = f"当前套餐为 {plan or 'unknown'}，跳过 Free 自动 Codex OAuth"
+            message = f"Gói hiện tại là {plan or 'unknown'}, bỏ qua Free Codex OAuth tự động"
             logger.info("[Plan][Codex] %s: %s", email, message)
             return {"plan": plan_result, "pay153": pay153_result, "codex": _skipped_codex(message)}
         if plan_result.get("plus_trial_eligible") is not False:
-            message = "Free 账号存在 Plus 试用资格或资格未知，跳过自动 Codex OAuth"
+            message = "Tài khoản Free có quyền dùng thử Plus hoặc chưa xác định, bỏ qua Codex OAuth tự động"
             logger.info("[Plan][Codex] %s: %s", email, message)
             return {"plan": plan_result, "pay153": pay153_result, "codex": _skipped_codex(message)}
 
-        logger.info("[Plan][Codex] 已确认 Free 且无 Plus 试用，复用当前注册浏览器执行 OAuth: %s", email)
+        logger.info("[Plan][Codex] Đã xác nhận Free và không có bản dùng thử Plus，tái sử dụng trình duyệt đăng ký hiện tại để thực hiện OAuth: %s", email)
         codex_result = run_codex()
         return {"plan": plan_result, "pay153": pay153_result, "codex": codex_result}
 
     if generic_codex_enabled:
-        logger.info("[Plan][Codex] 套餐查询完成，启动通用 Codex OAuth: %s", email)
+        logger.info("[Plan][Codex] Tra cứu gói hoàn tất，khởi động Codex OAuth dùng chung: %s", email)
         codex_result = run_codex()
         return {"plan": plan_result, "pay153": pay153_result, "codex": codex_result}
 
     return {
         "plan": plan_result,
         "pay153": pay153_result,
-        "codex": _skipped_codex("套餐查询已完成，Free Codex 自动流程已关闭"),
+        "codex": _skipped_codex("Đã hoàn tất kiểm tra gói, Codex Free tự động đã tắt"),
     }

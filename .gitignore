@@ -138,6 +138,7 @@ logs/
 run/
 
 # Local agent/workflow state
+.agents/
 .codex/
 .zcode/
 .beads/

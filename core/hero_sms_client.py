@@ -240,7 +240,7 @@ def acquire_number_with_metadata(
             blocked = _COUNTRY_STORE.blocked_countries_for_provider(api_base, service_code)
             sticky_countries = _COUNTRY_STORE.sticky_countries(profile_key)
         except HeroSmsCountryStoreError as exc:
-            logger.warning("HeroSMS 国家记忆读取失败，继续按实时价格/库存选择：%s", exc)
+            logger.warning("HeroSMS Không thể đọc dữ liệu quốc gia đã lưu， tiếp tục chọn theo giá/số lượng còn lại theo thời gian thực：%s", exc)
             blocked = set()
             sticky_countries = []
         healthy_countries = [item for item in all_countries if item[0] not in blocked]
@@ -280,7 +280,7 @@ def acquire_number_with_metadata(
             ]
         ordered_countries = [*primary_selected, *fallback_countries]
         logger.info(
-            "[SMS:HeroSMS] auto 国家候选：lane=%s minPrice=%s maxPrice=%s pool=%s sticky=%s stickyMode=%s primary=%s fallback=%s selected=%s",
+            "[SMS:HeroSMS] auto danh sách quốc gia ứng viên：lane=%s minPrice=%s maxPrice=%s pool=%s sticky=%s stickyMode=%s primary=%s fallback=%s selected=%s",
             normalized_lane_key or "-",
             minimum_price or "-",
             price or "-",
@@ -300,7 +300,7 @@ def acquire_number_with_metadata(
         request_max_price = price or (str(candidate_cost) if candidate_cost is not None else "")
         if country_code.lower() == "auto":
             logger.info(
-                "[SMS:HeroSMS] auto 取号尝试：lane=%s country=%s offerCost=%s maxPrice=%s candidate=%s/%s",
+                "[SMS:HeroSMS] auto thử lấy số điện thoại：lane=%s country=%s offerCost=%s maxPrice=%s candidate=%s/%s",
                 normalized_lane_key or "-",
                 country_id,
                 str(candidate_cost) if candidate_cost is not None else "-",
@@ -328,9 +328,9 @@ def acquire_number_with_metadata(
                         f"getNumber {exc.code}",
                     )
                 except HeroSmsCountryStoreError as store_exc:
-                    logger.warning("HeroSMS 暂时不可用 country 记忆写入失败：%s", store_exc)
+                    logger.warning("HeroSMS Không thể lưu trạng thái của country tạm không khả dụng：%s", store_exc)
                 logger.info(
-                    "[SMS:HeroSMS] auto lane=%s country=%s offerCost=%s 取号失败 code=%s，继续尝试下一个 country",
+                    "[SMS:HeroSMS] auto lane=%s country=%s offerCost=%s lấy số điện thoại thất bại code=%s， thử country",
                     normalized_lane_key or "-",
                     country_id,
                     str(candidate_cost) if candidate_cost is not None else "-",
@@ -392,7 +392,7 @@ def record_country_unusable(metadata: dict | None, reason: str = "") -> None:
         else:
             _COUNTRY_STORE.mark_unusable(profile_key, country, reason)
     except HeroSmsCountryStoreError as exc:
-        logger.warning("HeroSMS 失败国家记忆写入失败：%s", exc)
+        logger.warning("HeroSMS Không thể lưu dữ liệu quốc gia lấy số thất bại：%s", exc)
 
 
 def record_country_verified(metadata: dict | None) -> None:
@@ -405,7 +405,7 @@ def record_country_verified(metadata: dict | None) -> None:
             metadata.get("price"),
         )
     except HeroSmsCountryStoreError as exc:
-        logger.warning("HeroSMS 成功国家记忆写入失败：%s", exc)
+        logger.warning("HeroSMS Không thể lưu dữ liệu quốc gia lấy số thành công：%s", exc)
 
 
 def get_status(http, *, api_base: object, api_key: object, activation_id: str) -> str:

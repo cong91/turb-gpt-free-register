@@ -249,6 +249,13 @@ def classify_email_change_state(snapshot: dict) -> str:
     """Classify only the states needed by the account email-change flow."""
     snapshot = snapshot if isinstance(snapshot, dict) else {}
     url = str(snapshot.get("url") or "").lower()
+    try:
+        location = urlsplit(url)
+    except ValueError:
+        return "unknown"
+    host = location.netloc.removesuffix(":443")
+    if location.scheme != "https" or host not in {"chatgpt.com", "auth.openai.com"}:
+        return "unknown"
     body = str(snapshot.get("body") or "").lower()
     inputs = snapshot.get("inputs") or []
     input_text = " ".join(
@@ -261,7 +268,7 @@ def classify_email_change_state(snapshot: dict) -> str:
         "邮箱已更新", "邮箱已更改",
     )):
         return "success"
-    if "auth.openai.com" in url and any(item.get("type") == "password" for item in inputs if isinstance(item, dict)):
+    if host == "auth.openai.com" and any(item.get("type") == "password" for item in inputs if isinstance(item, dict)):
         return "password"
     if (
         any(marker in url or marker in body for marker in ("/mfa", "/totp", "authenticator", "two-factor", "two factor"))
@@ -270,12 +277,11 @@ def classify_email_change_state(snapshot: dict) -> str:
         return "totp"
     if "verification_code" in input_text or "one-time-code" in input_text or "verification code" in body:
         return "email_otp"
-    if "settings" in url or body.strip() in {"account", "settings account"} or "account settings" in body:
-        return "settings"
-    if "chatgpt.com" in url and not any(
-        marker in input_text for marker in ("email", "password", "one-time-code", "verification_code")
-    ):
-        return "authenticated"
+    if host == "chatgpt.com" and not (location.path == "/auth" or location.path.startswith("/auth/")):
+        if "settings" in url or body.strip() in {"account", "settings account"} or "account settings" in body:
+            return "settings"
+        if not any(marker in input_text for marker in ("email", "password", "one-time-code", "verification_code")):
+            return "authenticated"
     return "unknown"
 
 
@@ -303,13 +309,24 @@ def _login_chatgpt_with_credentials(driver, credentials: CodexLoginCredentials) 
         _visible,
     )
     from core.browser_email_entry import _submit_email_step, _type_email_address
+    from core.browser_login_password_choice import (
+        choose_login_password,
+        is_login_code_entry,
+    )
     from core.browser_page_actions import _maybe_accept
 
     driver.get("https://chatgpt.com/auth/login")
     _maybe_accept(driver)
-    _type_email_address(driver, credentials.email, timeout=20)
-    _submit_email_step(driver, credentials.email)
-    state = _wait_for_change_state(driver)
+    state = classify_email_change_state(_page_snapshot(driver))
+    if state == "unknown":
+        if is_login_code_entry(driver):
+            state = "email_otp"
+        else:
+            _type_email_address(driver, credentials.email, timeout=20)
+            _submit_email_step(driver, credentials.email)
+            state = _wait_for_change_state(driver)
+    if state == "email_otp" and credentials.password and choose_login_password(driver):
+        state = "password"
     if state == "password":
         end = time.time() + 25
         while time.time() < end:
@@ -325,8 +342,6 @@ def _login_chatgpt_with_credentials(driver, credentials: CodexLoginCredentials) 
                 break
             time.sleep(0.4)
         state = _wait_for_change_state(driver, ignored={"password"})
-    if state == "email_otp":
-        raise RuntimeError("email OTP is required; credential email fallback is disabled")
     if state == "totp":
         previous_code = None
         for attempt in range(2):
@@ -343,6 +358,8 @@ def _login_chatgpt_with_credentials(driver, credentials: CodexLoginCredentials) 
                 return
             if state != "totp" or attempt == 1:
                 break
+    if state == "email_otp":
+        raise RuntimeError("email OTP is required; credential email fallback is disabled")
     if state not in {"authenticated", "settings"}:
         raise RuntimeError(f"ChatGPT credential login did not complete: state={state}")
 

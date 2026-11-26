@@ -31,7 +31,7 @@ class AccountLocaleTests(unittest.TestCase):
 
     @patch("core.db.insert_account", return_value=11)
     def test_checkpoint_persists_geo_locale_on_account(self, insert_account):
-        from core.account_export import checkpoint_account_data
+        from core.account_persistence import checkpoint_account_data
 
         with patch("core.email_provider.mark_email_consumed"):
             checkpoint_account_data(

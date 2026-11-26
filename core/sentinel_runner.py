@@ -213,8 +213,8 @@ def generate_sentinel_token(
             "--cookie", runner_cookie,
         ]
 
-        logger.info(f"[SentinelRunner] 调用 Node 生成 token, flow={flow}")
-        logger.debug(f"[SentinelRunner] 命令: {' '.join(cmd)}")
+        logger.info(f"[SentinelRunner] Gọi Node tạo token, flow={flow}")
+        logger.debug(f"[SentinelRunner] Lệnh: {' '.join(cmd)}")
 
         # 关键：禁用 sentinel.config.json 自动发现（避免外部配置干扰）
         env = os.environ.copy()
@@ -278,10 +278,10 @@ def generate_sentinel_token(
             for k, v in parsed.items()
         }
         logger.info(
-            f"[SentinelRunner] token 生成成功, flow={flow}, "
-            f"包含 turnstile={'t' in parsed and bool(parsed.get('t'))}, "
-            f"包含 so={bool(parsed.get('so'))}, "
-            f"字段: {field_summary}"
+            f"[SentinelRunner] token tạo thành công, flow={flow}, "
+            f"bao gồm turnstile={'t' in parsed and bool(parsed.get('t'))}, "
+            f"bao gồm so={bool(parsed.get('so'))}, "
+            f"trường: {field_summary}"
         )
         return token_text
 

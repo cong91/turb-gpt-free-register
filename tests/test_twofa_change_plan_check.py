@@ -28,7 +28,7 @@ class TwofaChangePlanCheckTests(unittest.TestCase):
 
         with (
             patch("core.plan_check_service.run_sync_plan_check", return_value=service_result) as check_plan,
-            patch("core.account_export.BrowserPageTransport") as transport_type,
+            patch("core.browser_transport.BrowserPageTransport") as transport_type,
         ):
             transport_type.return_value = browser_transport
             run_twofa_plan_check(
@@ -69,7 +69,7 @@ class TwofaChangePlanCheckTests(unittest.TestCase):
                 "core.plan_check_service.run_sync_plan_check",
                 return_value={"accepted": False, "ok": False, "error": "plan unavailable"},
             ),
-            patch("core.account_export.BrowserPageTransport"),
+            patch("core.browser_transport.BrowserPageTransport"),
         ):
             run_twofa_plan_check(
                 account_id=314,
@@ -101,7 +101,7 @@ class TwofaChangePlanCheckTests(unittest.TestCase):
                 "core.plan_check_service.run_sync_plan_check",
                 side_effect=RuntimeError("service unavailable"),
             ),
-            patch("core.account_export.BrowserPageTransport"),
+            patch("core.browser_transport.BrowserPageTransport"),
         ):
             run_twofa_plan_check(
                 account_id=314,
@@ -122,7 +122,7 @@ class TwofaChangePlanCheckTests(unittest.TestCase):
         result = {"ok": True, "persisted": True}
         with (
             patch("core.plan_check_service.run_sync_plan_check") as check_plan,
-            patch("core.account_export.BrowserPageTransport") as transport_type,
+            patch("core.browser_transport.BrowserPageTransport") as transport_type,
         ):
             run_twofa_plan_check(
                 account_id=314,
@@ -148,7 +148,7 @@ class TwofaChangePlanCheckTests(unittest.TestCase):
                 "core.plan_check_service.run_sync_plan_check",
                 return_value={"accepted": False, "ok": False, "error": "plan unavailable"},
             ),
-            patch("core.account_export.BrowserPageTransport"),
+            patch("core.browser_transport.BrowserPageTransport"),
         ):
             run_twofa_plan_check(
                 account_id=314,

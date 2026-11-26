@@ -249,7 +249,8 @@ class AccountLivenessTests(unittest.TestCase):
         with patch.object(live_service, "_QUEUE_SLOTS", slot), \
              patch.object(live_service.db, "mark_account_live_check_running", return_value=True), \
              patch.object(live_service.db, "get_account", return_value={"email_source": "remail"}), \
-             patch.object(live_service.db, "update_account_liveness"), \
+             patch.object(live_service.db, "get_account_token_snapshot", return_value={"token_generation": None}), \
+             patch.object(live_service.db, "update_account_liveness", return_value=True), \
              patch.object(live_service, "_append_log"), \
              patch("config.proxy.ROTATING_PROXY_ENABLED", False), \
              patch.object(live_service, "resolve_plan_check_route", return_value={

@@ -9,10 +9,11 @@ import logging
 import random
 import time
 
-from core.account_export import checkpoint_account_data
+from core import account_persistence
 from core.browser_challenge import (
     wait_for_browser_challenge as _wait_for_browser_challenge,
 )
+from core.browser_chatgpt_session import _fetch_chatgpt_session
 from core.browser_email_entry import (
     _assert_not_external_idp,
     _submit_email_step,
@@ -81,9 +82,6 @@ from core.time_utils import local_today
 
 logger = logging.getLogger(__name__)
 
-# 连续收到 WARNING_BANNER 多少次后刷新 ChatGPT 页面重读 session（测试共享该阈值）。
-_SESSION_BANNER_REFRESH_AFTER = 5
-
 
 def _reset_login_page_for_retry(driver) -> None:
     """Tải lại login page trước retry để bỏ DOM SPA đã bị unmount sau submit."""
@@ -107,21 +105,21 @@ def _submit_email_and_wait_next(driver, email: str | None, attempts: int = 3, al
             email_text = str(email or "").strip()
             values = [str(i.get("value") or "") for i in (state.get("inputs") or [])]
             if not any(v.strip().lower() == email_text.lower() for v in values):
-                logger.warning("%s 邮箱写入校验失败，准备重试：attempt=%s/%s state=%s", _log_prefix(driver), attempt, attempts, state)
+                logger.warning("%s Địa chỉ email đã điền không qua kiểm tra，chuẩn bị thử lại：attempt=%s/%s state=%s", _log_prefix(driver), attempt, attempts, state)
                 time.sleep(0.8)
                 continue
-            logger.info("%s 已填写邮箱并校验通过：%s", _log_prefix(driver), email)
+            logger.info("%s Đã điền và kiểm tra địa chỉ email thành công：%s", _log_prefix(driver), email)
             human_delay("form")
             _submit_email_step(driver, email)
-            logger.info("%s 已提交邮箱，等待进入密码页或验证码页（%s/%s）", _log_prefix(driver), attempt, attempts)
+            logger.info("%s Đã gửi địa chỉ email，chờ trang mật khẩu hoặc mã xác minh（%s/%s）", _log_prefix(driver), attempt, attempts)
             state_name = _wait_email_submit_next_state(driver, email, timeout=20)
             if state_name == "login_password" and not allow_login_password:
                 raise RuntimeError(f"邮箱提交后进入登录密码页，按已注册/不可用邮箱处理并停用: url={getattr(driver, 'current_url', '') or 'https://auth.openai.com/log-in/password'}")
             if state_name in ("password", "otp", "logged_in", "login_password"):
-                logger.info("%s 邮箱提交后已进入下一步：%s", _log_prefix(driver), state_name)
+                logger.info("%s Đã sang bước tiếp theo sau khi gửi email：%s", _log_prefix(driver), state_name)
                 return state_name
             logger.warning(
-                "%s 邮箱提交后仍未进入下一步：%s，准备重填重试",
+                "%s Chưa sang bước tiếp theo sau khi gửi email：%s，chuẩn bị điền lại và gửi lại",
                 _log_prefix(driver),
                 state_name,
             )
@@ -133,7 +131,7 @@ def _submit_email_and_wait_next(driver, email: str | None, attempts: int = 3, al
             if attempt >= attempts or not _is_transient_email_submission_error(exc):
                 raise
             logger.warning(
-                "%s 邮箱提交后的页面状态读取遇到临时错误，reload 登录页后重试：attempt=%s/%s error=%s",
+                "%s Gặp lỗi tạm thời khi đọc trạng thái trang sau khi gửi email，reload trang đăng nhập rồi thử lại：attempt=%s/%s error=%s",
                 _log_prefix(driver),
                 attempt,
                 attempts,
@@ -216,7 +214,7 @@ def _complete_email_otp(
     for otp_attempt in range(1, max(1, int(max_attempts)) + 1):
         if current_otp is None:
             logger.info(
-                "%s[OTP] 等待验证码：%s（第 %s/%s 次）",
+                "%s[OTP] Đang chờ mã xác minh：%s（lần thử %s/%s hiện tại）",
                 _log_prefix(driver),
                 email,
                 otp_attempt,
@@ -237,7 +235,7 @@ def _complete_email_otp(
                 if otp_attempt >= max_attempts:
                     raise
                 logger.warning(
-                    "%s[OTP] 取码失败，先重新发送验证码再请求新码（%s/%s）：%s: %s",
+                    "%s[OTP] Không lấy được mã，gửi lại mã xác minh rồi yêu cầu mã mới（%s/%s）：%s: %s",
                     _log_prefix(driver),
                     otp_attempt + 1,
                     max_attempts,
@@ -254,20 +252,20 @@ def _complete_email_otp(
                 continue
 
         try:
-            logger.info("%s[OTP] 收到验证码：%s", _log_prefix(driver), current_otp)
+            logger.info("%s[OTP] Đã nhận được mã xác minh", _log_prefix(driver))
             _ensure_email_otp_page_ready(driver)
             _clear_otp_inputs(driver)
             _type_otp(driver, current_otp)
             previous_submitted_otp = current_otp
-            logger.info("%s[OTP] 已填写邮箱验证码", _log_prefix(driver))
+            logger.info("%s[OTP] Đã nhập mã xác minh email", _log_prefix(driver))
             _check_manual_stop()
             human_delay("otp_input")
             try:
                 _click_continue(driver)
-                logger.info("%s[OTP] 已提交邮箱验证码，等待资料页或登录态", _log_prefix(driver))
+                logger.info("%s[OTP] Đã gửi mã xác minh email，chờ trang hồ sơ hoặc trạng thái đăng nhập", _log_prefix(driver))
             except Exception as exc:  # noqa: BLE001
                 logger.info(
-                    "%s[OTP] 未找到显式提交按钮，继续等待页面状态：%s",
+                    "%s[OTP] Không tìm thấy nút gửi riêng，tiếp tục chờ trạng thái trang：%s",
                     _log_prefix(driver),
                     str(exc)[:120],
                 )
@@ -291,7 +289,7 @@ def _complete_email_otp(
             raise RuntimeError("邮箱验证码提交失败，已达到最大重试次数")
 
         logger.warning(
-            "%s[OTP] 验证码提交失败，准备重新发送并重新获取验证码（%s/%s）",
+            "%s[OTP] Gửi mã xác minh không thành công，chuẩn bị gửi lại và lấy mã mới（%s/%s）",
             _log_prefix(driver),
             otp_attempt + 1,
             max_attempts,
@@ -446,7 +444,7 @@ def _fill_birthday_or_age(driver, birthday: str, age: int) -> str | None:
         """, birthday)
         return 'spinbutton'
     except Exception as exc:  # noqa: BLE001
-        logger.debug('%s spinbutton 生日填写失败：%s', _log_prefix(driver), exc)
+        logger.debug('%s spinbutton không điền được ngày sinh：%s', _log_prefix(driver), exc)
         return None
 
 
@@ -615,16 +613,16 @@ def _click_continue_with_password_link(driver) -> bool:
     except Exception:  # noqa: BLE001, S110
         pass
     if clicked:
-        logger.info("%s 已点击 'Continue with password' 链接，等待密码表单", _log_prefix(driver))
+        logger.info("%s Đã nhấp vào liên kết 'Continue with password'  trên trang，chờ biểu mẫu mật khẩu", _log_prefix(driver))
         time.sleep(2.0)
         return True
-    logger.info("%s 未找到 'Continue with password' 链接，直接导航到 /create-account/password", _log_prefix(driver))
+    logger.info("%s Không tìm thấy liên kết 'Continue with password'  trên trang，chuyển thẳng đến /create-account/password", _log_prefix(driver))
     try:
         driver.get("https://auth.openai.com/create-account/password")
         time.sleep(2.0)
         return True
     except Exception as exc:  # noqa: BLE001
-        logger.warning("%s 导航到 /create-account/password 失败: %s", _log_prefix(driver), exc)
+        logger.warning("%s Chuyển đến /create-account/password không thành công: %s", _log_prefix(driver), exc)
         return False
 
 
@@ -660,7 +658,7 @@ def _fill_password_page_if_present(driver, email: str, timeout: int = 25) -> str
                 f"url={getattr(driver, 'current_url', '') or 'https://auth.openai.com/log-in/password'}"
             )
         password = _registration_password()
-        logger.info("%s 检测到 create-account/password，准备设置密码（%s 位）：email=%s", _log_prefix(driver), len(password), email)
+        logger.info("%s Đã thấy trang create-account/password，chuẩn bị đặt mật khẩu（%s ký tự）：email=%s", _log_prefix(driver), len(password), email)
         result = driver.execute_script(r"""
         const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
           && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none'
@@ -690,16 +688,16 @@ def _fill_password_page_if_present(driver, email: str, timeout: int = 25) -> str
         initial_url = str(getattr(driver, "current_url", "") or "")
         _human_click(driver, result.get("button"), label="password_submit")
         _wait_after_password_submit(driver, initial_url, timeout=min(5.0, max(0.0, float(timeout))))
-        logger.info("%s 已填写并提交密码页", _log_prefix(driver))
+        logger.info("%s Đã điền và gửi biểu mẫu mật khẩu", _log_prefix(driver))
         # 提交密码后通常进入邮箱验证码页，最多等一段时间。
         wait_end = time.time() + 20
         while time.time() < wait_end:
             _raise_if_account_unusable(driver)
             if _is_email_verification_page(driver):
-                logger.info("%s 密码提交后已进入邮箱验证码页", _log_prefix(driver))
+                logger.info("%s Đã vào trang xác minh email sau khi gửi mật khẩu", _log_prefix(driver))
                 return password
             if _has_access_token(driver):
-                logger.info("%s 密码提交后已检测到登录态", _log_prefix(driver))
+                logger.info("%s Đã thấy trạng thái đăng nhập sau khi gửi mật khẩu", _log_prefix(driver))
                 return password
             if _is_signup_password_page(driver):
                 submission_error = _password_submission_error(driver, last)
@@ -718,7 +716,7 @@ def _fill_password_page_if_present(driver, email: str, timeout: int = 25) -> str
         raise RuntimeError(
             f"邮箱验证码页未能跳转到 create-account/password，拒绝绕过密码步骤: state={last}"
         )
-    logger.info("%s 未检测到密码页，继续后续流程 last=%s", _log_prefix(driver), last)
+    logger.info("%s Không thấy trang mật khẩu，tiếp tục các bước sau last=%s", _log_prefix(driver), last)
     return None
 
 
@@ -773,10 +771,10 @@ def _accept_profile_consents(driver) -> int:
         """) or {}
         count = int(result.get('count') or 0)
         if count:
-            logger.info("%s 已勾选 about-you/profile 同意协议复选框：%s", _log_prefix(driver), result.get('names'))
+            logger.info("%s Đã tích ô đồng ý điều khoản trong about-you/profile thành công：%s", _log_prefix(driver), result.get('names'))
         return count
     except Exception as exc:  # noqa: BLE001
-        logger.debug('%s 勾选 profile consent 失败：%s', _log_prefix(driver), exc)
+        logger.debug('%s Tích ô profile consent không thành công：%s', _log_prefix(driver), exc)
         return 0
 
 
@@ -790,15 +788,15 @@ def _complete_profile_page(driver, name: str, birthday: str, timeout: int = 45) 
     while time.time() < end:
         time.sleep(1)
         if _has_access_token(driver):
-            logger.info('%s 已检测到登录态，资料页可能已跳过', _log_prefix(driver))
+            logger.info('%s Đã thấy trạng thái đăng nhập，có thể đã bỏ qua trang hồ sơ', _log_prefix(driver))
             return False
         snap = _page_snapshot(driver)
         last_snapshot = snap
         if not _is_profile_like(snap):
-            logger.info('%s 等待资料页中：url=%s', _log_prefix(driver), snap.get('url'))
+            logger.info('%s Đang chờ trang hồ sơ：url=%s', _log_prefix(driver), snap.get('url'))
             continue
 
-        logger.info('%s 检测到资料页，开始填写姓名生日：url=%s inputs=%s', _log_prefix(driver), snap.get('url'), snap.get('inputs'))
+        logger.info('%s Đã thấy trang hồ sơ，bắt đầu điền họ tên và ngày sinh：url=%s inputs=%s', _log_prefix(driver), snap.get('url'), snap.get('inputs'))
         name_ok = False
         # 常见单姓名字段
         for selectors in [
@@ -806,7 +804,7 @@ def _complete_profile_page(driver, name: str, birthday: str, timeout: int = 45) 
             ["input[placeholder*='Name']", "input[placeholder*='name']", "input[aria-label*='Name']", "input[aria-label*='name']"],
         ]:
             if _select_or_type(driver, selectors, name, timeout=3):
-                logger.info("%s 已填写姓名字段：%s", _log_prefix(driver), name)
+                logger.info("%s Đã điền trường họ tên：%s", _log_prefix(driver), name)
                 name_ok = True
                 break
         # 兼容 first/last 分开
@@ -822,12 +820,12 @@ def _complete_profile_page(driver, name: str, birthday: str, timeout: int = 45) 
         birth_ok = bool(birth_mode)
         if birth_ok:
             if birth_mode == 'age':
-                logger.info("%s 已填写年龄字段：%s", _log_prefix(driver), age)
+                logger.info("%s Đã điền trường tuổi：%s", _log_prefix(driver), age)
             else:
-                logger.info("%s 已填写生日字段 mode=%s value=%s", _log_prefix(driver), birth_mode, birthday)
+                logger.info("%s Đã điền trường ngày sinh mode=%s value=%s", _log_prefix(driver), birth_mode, birthday)
 
         if not name_ok or not birth_ok:
-            logger.warning('%s 资料页字段未填完整 name_ok=%s birth_ok=%s snapshot=%s', _log_prefix(driver), name_ok, birth_ok, snap)
+            logger.warning('%s Biểu mẫu hồ sơ chưa được điền đầy đủ name_ok=%s birth_ok=%s snapshot=%s', _log_prefix(driver), name_ok, birth_ok, snap)
             continue
 
         _accept_profile_consents(driver)
@@ -838,12 +836,12 @@ def _complete_profile_page(driver, name: str, birthday: str, timeout: int = 45) 
                 profile_error = _profile_submission_error(_page_snapshot(driver))
                 if profile_error:
                     logger.error(
-                        '%s about-you 提交被服务端拒绝：%s',
+                        '%s about-you bị máy chủ từ chối khi gửi：%s',
                         _log_prefix(driver),
                         profile_error,
                     )
                     raise RuntimeError(_profile_submission_failure_message(profile_error))
-                logger.info('%s 已点击资料页提交按钮，等待 OAuth 跳转', _log_prefix(driver))
+                logger.info('%s Đã nhấp nút gửi trên trang hồ sơ，đang chờ OAuth chuyển hướng', _log_prefix(driver))
     # Collect delayed terminal errors after the profile submission.
 
                 def _left_profile(snap: dict) -> bool:
@@ -856,14 +854,14 @@ def _complete_profile_page(driver, name: str, birthday: str, timeout: int = 45) 
                 )
                 if delayed_error:
                     logger.error(
-                        '%s about-you 提交被服务端拒绝（延迟渲染）：%s',
+                        '%s about-you bị máy chủ từ chối khi gửi（hiển thị trễ）：%s',
                         _log_prefix(driver),
                         delayed_error,
                     )
                     raise RuntimeError(_profile_submission_failure_message(delayed_error))
                 return True
             time.sleep(1)
-        logger.warning('%s 找不到可点击的资料页提交按钮 snapshot=%s', _log_prefix(driver), _page_snapshot(driver))
+        logger.warning('%s Không tìm thấy nút gửi có thể nhấp trên trang hồ sơ snapshot=%s', _log_prefix(driver), _page_snapshot(driver))
     raise RuntimeError(f'等待/填写资料页超时，最后页面：{last_snapshot}')
 
 
@@ -906,146 +904,6 @@ def _click_if_enabled_submit(driver) -> bool:
         return True
     except Exception:  # noqa: BLE001
         return False
-
-
-def _read_chatgpt_session_once(driver) -> dict | None:
-    """当前页面必须在 chatgpt.com；读取 /api/auth/session，拿不到 token 返回 None。"""
-    request_session = getattr(driver, "get_chatgpt_auth_session", None)
-    if callable(request_session):
-        try:
-            data = request_session()
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("%s /api/auth/session request failed: %s", _log_prefix(driver), exc)
-            return None
-        if isinstance(data, dict):
-            if data.get("accessToken"):
-                logger.info("%s /api/auth/session 已返回 accessToken", _log_prefix(driver))
-            else:
-                logger.info("%s 等待 ChatGPT session 写入 accessToken，当前响应 keys=%s", _log_prefix(driver), list(data.keys()))
-            return data
-        return None
-
-    script = r"""
-    const done = arguments[0];
-    fetch('/api/auth/session', {credentials: 'include', cache: 'no-store'})
-      .then(r => r.json().then(data => {
-        if (data && typeof data === 'object') data._http_status = r.status;
-        done({ok: true, data});
-      }))
-      .catch(e => done({ok: false, error: String(e)}));
-    """
-    result = driver.execute_async_script(script)
-    if result and result.get("ok"):
-        data = result.get("data") or {}
-        if isinstance(data, dict):
-            data.setdefault("_http_status", result.get("status"))
-            if data.get("accessToken"):
-                logger.info("%s /api/auth/session 已返回 accessToken", _log_prefix(driver))
-            else:
-                logger.info("%s 等待 ChatGPT session 写入 accessToken，当前响应 keys=%s", _log_prefix(driver), list(data.keys()))
-            return data
-    return None
-
-
-def _switch_to_chatgpt_window_if_any(driver) -> bool:
-    """有些浏览器/适配层会在新窗口完成 callback；尝试切到已有 chatgpt.com 句柄。"""
-    try:
-        handles = list(getattr(driver, "window_handles", []) or [])
-        current_handle = None
-        try:
-            current_handle = getattr(driver, "current_window_handle", None)
-        except Exception:  # noqa: BLE001
-            current_handle = None
-        for handle in handles:
-            try:
-                driver.switch_to.window(handle)
-                if "chatgpt.com" in str(getattr(driver, "current_url", "") or ""):
-                    return True
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("切换浏览器窗口探测失败：%s: %s", type(exc).__name__, exc)
-                continue
-        if current_handle is not None:
-            try:
-                driver.switch_to.window(current_handle)
-            except Exception:  # noqa: BLE001, S110
-                pass
-    except Exception:  # noqa: BLE001, S110
-        pass
-    return False
-
-
-def _fetch_chatgpt_session(driver, timeout: int = 90, auto_jump_wait: int = 15) -> dict:
-    """等待页面完成跳转并从 ChatGPT 页面内读取登录 session/accessToken。
-
-    旧逻辑会在认证域上一直等待到总超时，部分浏览器场景下
-    实际账号已创建成功但当前句柄 URL 没及时更新，导致白等 120 秒。现在只给
-    自动跳转 `auto_jump_wait` 秒；超过后立即主动打开 chatgpt.com 读 session。
-    """
-    end = time.time() + timeout
-    auto_jump_end = time.time() + max(3, int(auto_jump_wait or 15))
-    last_data = None
-    forced_chatgpt_open = False
-    banner_count = 0
-    banner_refresh_done = False
-    session_banner_refresh_after = _SESSION_BANNER_REFRESH_AFTER
-
-    while time.time() < end:
-        _check_manual_stop()
-        try:
-            current = str(driver.current_url or '')
-        except Exception:  # noqa: BLE001
-            current = ''
-
-        if 'chatgpt.com' not in current:
-            if _switch_to_chatgpt_window_if_any(driver):
-                current = str(getattr(driver, "current_url", "") or "")
-            elif time.time() >= auto_jump_end and not forced_chatgpt_open:
-                try:
-                    logger.info("%s 未在 %ss 内观察到当前窗口跳转 chatgpt.com，主动打开 ChatGPT 内读取 session", _log_prefix(driver), int(auto_jump_wait or 15))
-                    _safe_get(driver, "https://chatgpt.com/", timeout=35, attempts=2, accept_hosts=("chatgpt.com",))
-                    forced_chatgpt_open = True
-                    time.sleep(3)
-                    current = str(getattr(driver, "current_url", "") or "")
-                except Exception as exc:  # noqa: BLE001
-                    last_data = f"{type(exc).__name__}: {exc}"
-            else:
-                time.sleep(1)
-                continue
-
-        if 'chatgpt.com' in current:
-            data = _read_chatgpt_session_once(driver)
-            if isinstance(data, dict):
-                if data.get("accessToken"):
-                    return data
-                last_data = data
-                if "WARNING_BANNER" in data:
-                    banner_count += 1
-                    if banner_count >= session_banner_refresh_after:
-                        if banner_refresh_done:
-                            raise RuntimeError(
-                                "等待 /api/auth/session accessToken 超时，最后响应: "
-                                f"{str(data)[:800]}"
-                            )
-                        logger.warning(
-                            "%s /api/auth/session 连续收到 WARNING_BANNER，刷新 ChatGPT 页面后重读 session",
-                            _log_prefix(driver),
-                        )
-                        try:
-                            driver.refresh()
-                        except Exception as exc:  # noqa: BLE001
-                            logger.warning("%s ChatGPT 页面刷新失败，改为重新打开：%s", _log_prefix(driver), exc)
-                            _safe_get(driver, "https://chatgpt.com/", timeout=35, attempts=1, accept_hosts=("chatgpt.com",))
-                        banner_refresh_done = True
-                        banner_count = 0
-                        time.sleep(3)
-                        continue
-                else:
-                    banner_count = 0
-            else:
-                last_data = "session 暂无 accessToken"
-        time.sleep(2)
-
-    raise RuntimeError(f"等待 /api/auth/session accessToken 超时，最后响应: {str(last_data)[:800]}")
 
 
 def _check_manual_stop() -> None:
@@ -1101,7 +959,7 @@ def release_registration_email_on_failure(
                 from core.paymesh_mail_client import block_account_card
                 block_account_card(email, reason="terms_rejected")
             except Exception:
-                logger.debug("%s 标记 Paymesh card blocked 失败", log_prefix, exc_info=True)
+                logger.debug("%s Đánh dấu Paymesh card blocked không thành công", log_prefix, exc_info=True)
         release_status = release_status_for_failure(exc, create_acknowledged=create_acknowledged)
         note = f"{note_prefix}: {error_text[:180]}" if note_prefix else note_text[:180]
         release_email(email, status=release_status, note=note)
@@ -1135,7 +993,7 @@ def run_registration_page_flow(
     on_account_created=None,
     checkpoint_extras_factory=None,
     early_checkpoint: bool = False,
-    log_prefix: str = "[Browser注册]",
+    log_prefix: str = "[Browser đăng ký]",
     failure_note_prefix: str = "",
     release_failure: bool = True,
     raise_failure: bool = False,
@@ -1161,7 +1019,7 @@ def run_registration_page_flow(
     supplier = _supplier_after_input if email_supplier is not None else None
     try:
         otp_after_ts = time.time()
-        logger.info("%s 打开登录页：https://chatgpt.com/auth/login", log_prefix)
+        logger.info("%s Mở trang đăng nhập：https://chatgpt.com/auth/login", log_prefix)
         _safe_get(
             driver,
             "https://chatgpt.com/auth/login",
@@ -1172,7 +1030,7 @@ def run_registration_page_flow(
         human_delay("navigate")
         if warmup_after_login:
             _page_warmup(driver, reason="login_page")
-        logger.info("%s 登录页加载完成，准备填写邮箱", log_prefix)
+        logger.info("%s Trang đăng nhập đã tải xong，chuẩn bị điền địa chỉ email", log_prefix)
         _maybe_accept(driver)
         _check_manual_stop()
 
@@ -1212,7 +1070,7 @@ def run_registration_page_flow(
         )
 
         # about-you / profile 信息页：必须完成或确认已有登录态，不能静默跳过。
-        logger.info("%s 开始等待资料页/登录态", log_prefix)
+        logger.info("%s Bắt đầu chờ trang hồ sơ/trạng thái đăng nhập", log_prefix)
         _check_manual_stop()
         profile_submitted = _complete_profile_page(driver, name, birthday, timeout=60)
         if profile_submitted:
@@ -1227,7 +1085,7 @@ def run_registration_page_flow(
                     if checkpoint_extras_factory is not None
                     else checkpoint_extras or {}
                 )
-                account_id = checkpoint_account_data(
+                account_id = account_persistence.checkpoint_account_data(
                     email=email,
                     access_token="",
                     email_source=resolve_email_source(email),
@@ -1243,7 +1101,7 @@ def run_registration_page_flow(
                     },
                 )
                 logger.info(
-                    "%s about-you 检查点已保存（账号已创建，等待 session）：account_id=%s twofa=pending",
+                    "%s about-you Đã lưu điểm kiểm tra（đã tạo tài khoản，đang chờ session）：account_id=%s twofa=pending",
                     log_prefix,
                     account_id,
                 )
@@ -1256,7 +1114,7 @@ def run_registration_page_flow(
             # 给 OAuth 回调 / session cookie 写入一点时间。
             human_delay("post_auth")
 
-        logger.info("%s 等待 ChatGPT 跳转并写入 session/accessToken", log_prefix)
+        logger.info("%s Chờ ChatGPT chuyển hướng và ghi session/accessToken", log_prefix)
         _check_manual_stop()
         try:
             session_reader = session_fetch or _fetch_chatgpt_session
@@ -1269,7 +1127,7 @@ def run_registration_page_flow(
             if session_recovery is None:
                 raise
             logger.warning(
-                "%s 首轮未拿到 accessToken，进入恢复流程：%s",
+                "%s Chưa lấy được accessToken，ở lượt đầu nên bắt đầu khôi phục：%s",
                 log_prefix,
                 str(session_err)[:200],
             )
@@ -1280,7 +1138,7 @@ def run_registration_page_flow(
                     # 账号已在 about-you 后落盘：不烧 alias、不重注册——
                     # 交给队列 login-retry（补做 2FA）用新 IP 重新登录。
                     logger.error(
-                        "%s session 恢复失败但账号已创建，交由队列 login 重试并补做 2FA：account_id=%s err=%s",
+                        "%s session Không khôi phục được phiên nhưng tài khoản đã được tạo，đưa vào hàng đợi login để thử lại và hoàn tất 2FA：account_id=%s err=%s",
                         log_prefix,
                         account_id,
                         str(recover_err)[:200],
@@ -1295,7 +1153,7 @@ def run_registration_page_flow(
                     }
                 raise
         access_token = session_info["accessToken"]
-        logger.info("%s 已拿到 accessToken：%s", log_prefix, email)
+        logger.info("%s Đã lấy được accessToken：%s", log_prefix, email)
         _check_manual_stop()
 
         token_extras = (
@@ -1305,7 +1163,7 @@ def run_registration_page_flow(
         )
         token_extras = dict(token_extras)
         token_extras.pop("session_pending", None)
-        account_id = checkpoint_account_data(
+        account_id = account_persistence.checkpoint_account_data(
             email=email,
             access_token=access_token,
             email_source=resolve_email_source(email),
@@ -1322,7 +1180,7 @@ def run_registration_page_flow(
                 "registration_birthday": birthday,
             },
         )
-        logger.info("%s token 检查点已保存：account_id=%s twofa=pending", log_prefix, account_id)
+        logger.info("%s token đã được lưu tại điểm kiểm tra：account_id=%s twofa=pending", log_prefix, account_id)
         _check_manual_stop()
         return {
             "success": True,
@@ -1335,8 +1193,8 @@ def run_registration_page_flow(
             "create_acknowledged": create_acknowledged,
         }
     except Exception as exc:
-        logger.error("%s 失败：%s: %s", log_prefix, type(exc).__name__, exc)
-        logger.debug("%s 失败详情", log_prefix, exc_info=True)
+        logger.error("%s Thất bại：%s: %s", log_prefix, type(exc).__name__, exc)
+        logger.debug("%s Chi tiết lỗi", log_prefix, exc_info=True)
         if raise_failure:
             raise
         if release_failure:

@@ -118,7 +118,7 @@ class SkyvernClient:
         payload["ad_blocker"] = bool(getattr(_cfg, "SKYVERN_AD_BLOCKER", True))
 
         safe_payload = dict(payload)
-        logger.info("[Skyvern] 创建 browser session: base=%s payload=%s", self.api_base, safe_payload)
+        logger.info("[Skyvern] Đang tạo browser session: base=%s payload=%s", self.api_base, safe_payload)
         resp = requests.post(
             f"{self.api_base}/v1/browser_sessions",
             headers=self._headers(),
@@ -198,7 +198,7 @@ class SkyvernClient:
         proxy_location = str(getattr(_cfg, "SKYVERN_PROXY_LOCATION", "") or "").strip()
         profile_id = "" if fresh_profile else str(getattr(_cfg, "SKYVERN_BROWSER_PROFILE_ID", "") or "").strip()
         safe_raw = dict(data)
-        logger.info("[Skyvern] browser session 已创建：session_id=%s browser_address=%s", session_id or "-", address)
+        logger.info("[Skyvern] browser session đã được tạo：session_id=%s browser_address=%s", session_id or "-", address)
         return SkyvernSession(
             connect_url=address,
             api_key_present=True,

@@ -181,6 +181,22 @@ def _registration_recheck_delay() -> float:
     return _float_setting("PLAN_CHECK_REGISTRATION_RECHECK_DELAY", 2.0, 0.0, 30.0)
 
 
+class _StalePlanTokenError(RuntimeError):
+    pass
+
+
+def _require_current_token(
+    account_id: int, email: str, access_token: str, token_generation: str | None,
+) -> None:
+    snapshot = db.get_account_token_snapshot(account_id, expected_email=email)
+    if (
+        snapshot is None
+        or snapshot["token_generation"] != token_generation
+        or str(snapshot["access_token"] or "").strip() != access_token
+    ):
+        raise _StalePlanTokenError("账号 token 已变更或安全操作正在进行，请重新查询")
+
+
 def _run_plan_check(
     *,
     account_id: int,
@@ -189,12 +205,15 @@ def _run_plan_check(
     trigger: str,
     proxy: str | None,
     timezone_offset_min: str,
+    token_generation: str | None,
     proxy_lane_id: int | None = None,
     lease_owner_id: str | None = None,
 ) -> dict:
+    result = None
     try:
         if not db.mark_account_plan_check_running(account_id):
             return {"ok": False, "error": "账号已删除或套餐查询状态已被重置"}
+        _require_current_token(account_id, email, access_token, token_generation)
 
         with required_account_proxy(
             proxy,
@@ -209,6 +228,7 @@ def _run_plan_check(
                 "proxy": plan_proxy,
                 "timezone_offset_min": timezone_offset_min,
             }
+            _require_current_token(account_id, email, access_token, token_generation)
             result = check_account_plan(access_token, **plan_kwargs)
             recheck_delay = _registration_recheck_delay()
             transient_failure = not bool(result.get("ok")) and bool(result.get("retryable"))
@@ -224,9 +244,10 @@ def _run_plan_check(
             )
             if should_recheck:
                 reason = "查询临时失败" if transient_failure else "暂未发现 Plus 试用资格"
-                logger.info("[Plan] 新账号%s，%.1fs 后复查一次: %s", reason, recheck_delay, email)
+                logger.info("[Plan] Tài khoản mới (%s), kiểm tra lại một lần sau %.1fs: %s", reason, recheck_delay, email)
                 time.sleep(recheck_delay)
                 _wait_for_rate_slot()
+                _require_current_token(account_id, email, access_token, token_generation)
                 recheck_result = check_account_plan(
                     access_token,
                     proxy=plan_proxy,
@@ -237,12 +258,15 @@ def _run_plan_check(
                     result = recheck_result
                 else:
                     logger.warning(
-                        "[Plan] 新账号资格复查失败，保留首次查询结果: %s, %s",
+                        "[Plan] Không thể kiểm tra lại điều kiện của tài khoản mới, giữ kết quả kiểm tra lần đầu: %s, %s",
                         email,
-                        recheck_result.get("error") or "未知错误",
+                        recheck_result.get("error") or "lỗi không xác định",
                     )
 
-            db.update_account_plan_check(acc_id=account_id, result=result)
+            db.update_account_plan_check(
+                acc_id=account_id, result=result, expected_email=email,
+                expected_token_generation=token_generation,
+            )
             from config import register as register_cfg
 
             if trigger == "manual_pay153_promotion":
@@ -250,6 +274,7 @@ def _run_plan_check(
                     run_account_pay153_promotion_probe,
                 )
 
+                _require_current_token(account_id, email, access_token, token_generation)
                 promotion_result = run_account_pay153_promotion_probe(
                     account_id=account_id,
                     email=email,
@@ -258,6 +283,7 @@ def _run_plan_check(
                 )
                 if promotion_result.get("status") == "success" and promotion_result.get("ok"):
                     _wait_for_rate_slot()
+                    _require_current_token(account_id, email, access_token, token_generation)
                     promotion_recheck = check_account_plan(
                         access_token,
                         proxy=plan_proxy,
@@ -266,14 +292,17 @@ def _run_plan_check(
                     )
                     if promotion_recheck.get("ok"):
                         result = promotion_recheck
-                        db.update_account_plan_check(acc_id=account_id, result=result)
+                        db.update_account_plan_check(
+                            acc_id=account_id, result=result, expected_email=email,
+                            expected_token_generation=token_generation,
+                        )
                     promotion_result = dict(promotion_result)
                     promotion_result["plus_trial_eligible_after"] = result.get("plus_trial_eligible")
                     try:
                         db.update_account_pay153_promotion(account_id, promotion_result)
                     except Exception:
                         logger.exception(
-                            "[PAY.153][Promotion] 保存复查结果失败: account_id=%s",
+                            "[PAY.153][Promotion] Không thể lưu kết quả kiểm tra lại: account_id=%s",
                             account_id,
                         )
 
@@ -295,9 +324,11 @@ def _run_plan_check(
                 }
                 if trigger == "manual_pay153_retry":
                     pay153_kwargs["allow_recovery"] = True
+                _require_current_token(account_id, email, access_token, token_generation)
                 run_registration_auto_pay153(
                     **pay153_kwargs,
                 )
+            _require_current_token(account_id, email, access_token, token_generation)
             auto_codex = _run_auto_codex_oauth_for_free_account(
                 account_id=account_id,
                 email=email,
@@ -307,11 +338,11 @@ def _run_plan_check(
                 proxy=active_proxy,
             )
         if auto_codex.get("accepted"):
-            logger.info("[Codex] Free 无 Plus 试用账号已自动执行 Codex OAuth: %s", email)
+            logger.info("[Codex] Đã tự động chạy Codex OAuth cho tài khoản Free không có bản dùng thử Plus: %s", email)
         elif auto_codex.get("reason") == "live_browser_required":
             logger.info(
-                "[Codex] 已跳过独立 OAuth：registration_driver=%s，"
-                "Codex 必须在注册 worker 内复用当前 browser: %s",
+                "[Codex] Đã bỏ qua OAuth riêng: registration_driver=%s, "
+                "Codex phải dùng lại browser hiện tại trong worker đăng ký: %s",
                 auto_codex.get("registration_driver") or "browser",
                 email,
             )
@@ -319,10 +350,10 @@ def _run_plan_check(
             "disabled", "trigger", "free_plus_or_unknown", "not_free",
             "already_success", "deactivated", "live_browser_required",
         }:
-            logger.warning("[Codex] Free 账号自动 OAuth 失败: %s, %s", email, auto_codex)
+            logger.warning("[Codex] OAuth tự động cho tài khoản Free thất bại: %s, %s", email, auto_codex)
         if result.get("ok"):
             logger.info(
-                "[Plan] 后台查询成功: %s, plan=%s, plus_trial=%s, trigger=%s",
+                "[Plan] Kiểm tra gói trong nền thành công: %s, plan=%s, plus_trial=%s, trigger=%s",
                 email,
                 result.get("current_plan_type") or "unknown",
                 bool(result.get("plus_trial_eligible")),
@@ -330,11 +361,23 @@ def _run_plan_check(
             )
         else:
             logger.warning(
-                "[Plan] 后台查询失败: %s, trigger=%s, error=%s",
+                "[Plan] Kiểm tra gói trong nền thất bại: %s, trigger=%s, error=%s",
                 email,
                 trigger,
-                result.get("error") or "未知错误",
+                result.get("error") or "lỗi không xác định",
             )
+        return result
+    except _StalePlanTokenError as exc:
+        if not isinstance(result, dict):
+            result = {"ok": False, "error": str(exc)}
+        try:
+            db.update_account_plan_check(
+                acc_id=account_id, result=result, expected_email=email,
+                expected_token_generation=token_generation,
+            )
+        except Exception:
+            logger.exception("[Plan] Không thể lưu trạng thái kiểm tra gói đã dừng: account_id=%s", account_id)
+        logger.warning("[Plan] Ngừng sử dụng token đã thay đổi: account_id=%s", account_id)
         return result
     except Exception as exc:
         result = {
@@ -343,10 +386,13 @@ def _run_plan_check(
             "error": f"{type(exc).__name__}: {str(exc)[:180]}",
         }
         try:
-            db.update_account_plan_check(acc_id=account_id, result=result)
+            db.update_account_plan_check(
+                acc_id=account_id, result=result, expected_email=email,
+                expected_token_generation=token_generation,
+            )
         except Exception:
-            logger.exception("[Plan] 写入后台查询异常状态失败: account_id=%s", account_id)
-        logger.exception("[Plan] 后台查询异常: %s", email)
+            logger.exception("[Plan] Không thể lưu trạng thái lỗi kiểm tra gói trong nền: account_id=%s", account_id)
+        logger.exception("[Plan] Lỗi kiểm tra gói trong nền: %s", email)
         return result
     finally:
         _QUEUE_SLOTS.release()
@@ -376,8 +422,13 @@ def run_sync_plan_check(
     if browser_transport is None:
         return {"ok": False, "accepted": False, "error": "browser transport is missing"}
 
+    snapshot = db.get_account_token_snapshot(account_id, expected_email=email)
+    plan_identity = {"expected_email": email}
+    if snapshot is not None and str(snapshot["access_token"] or "").strip() == access_token:
+        plan_identity["expected_token_generation"] = snapshot["token_generation"]
+
     if not db.claim_account_plan_check(acc_id=account_id, trigger=str(trigger or "manual")):
-        logger.info("[Plan] 账号已有套餐查询在排队/执行，跳过同浏览器同步查询: %s", email)
+        logger.info("[Plan] Tài khoản đã có lượt kiểm tra gói đang chờ hoặc đang chạy, bỏ qua kiểm tra đồng bộ trên cùng trình duyệt: %s", email)
         return {"ok": False, "accepted": False, "busy": True, "error": "该账号正在查询套餐"}
     try:
         if not db.mark_account_plan_check_running(account_id):
@@ -390,10 +441,30 @@ def run_sync_plan_check(
             browser_transport=browser_transport,
             timezone_offset_min=str(timezone_offset_min or "-"),
         )
-        db.update_account_plan_check(acc_id=account_id, result=result)
+        token_metadata_saved: list[bool] = []
+        saved = db.update_account_plan_check(
+            acc_id=account_id, result=result, token_metadata_saved=token_metadata_saved, **plan_identity,
+        )
+        token_metadata_valid = bool(
+            saved and token_metadata_saved and token_metadata_saved[0]
+            and "expected_token_generation" in plan_identity
+        )
+        if token_metadata_valid:
+            try:
+                _require_current_token(account_id, email, access_token, plan_identity["expected_token_generation"])
+            except _StalePlanTokenError:
+                token_metadata_valid = False
+        if not token_metadata_valid:
+            result = {
+                key: value for key, value in result.items()
+                if key not in {
+                    "email", "user_name", "user_id", "account_id", "exp", "claim_plan_type",
+                    "token_expired", "token_expires_at", "needs_live_check",
+                }
+            }
         if result.get("ok"):
             logger.info(
-                "[Plan] 同浏览器查询成功: %s, plan=%s, plus_trial=%s, trigger=%s",
+                "[Plan] Kiểm tra gói trên cùng trình duyệt thành công: %s, plan=%s, plus_trial=%s, trigger=%s",
                 email,
                 result.get("current_plan_type") or "unknown",
                 bool(result.get("plus_trial_eligible")),
@@ -401,10 +472,10 @@ def run_sync_plan_check(
             )
         else:
             logger.warning(
-                "[Plan] 同浏览器查询失败: %s, trigger=%s, error=%s",
+                "[Plan] Kiểm tra gói trên cùng trình duyệt thất bại: %s, trigger=%s, error=%s",
                 email,
                 trigger,
-                result.get("error") or "未知错误",
+                result.get("error") or "lỗi không xác định",
             )
         return {"accepted": True, **result}
     except Exception as exc:  # plan lookup must not undo the credential change.
@@ -415,10 +486,12 @@ def run_sync_plan_check(
             "error": f"{type(exc).__name__}: {str(exc)[:180]}",
         }
         try:
-            db.update_account_plan_check(acc_id=account_id, result=result)
+            db.update_account_plan_check(
+                acc_id=account_id, result=result, token_metadata_saved=None, **plan_identity,
+            )
         except Exception:
-            logger.exception("[Plan] 写入同浏览器查询异常状态失败: account_id=%s", account_id)
-        logger.exception("[Plan] 同浏览器查询异常: %s", email)
+            logger.exception("[Plan] Không thể lưu trạng thái lỗi kiểm tra gói trên cùng trình duyệt: account_id=%s", account_id)
+        logger.exception("[Plan] Lỗi kiểm tra gói trên cùng trình duyệt: %s", email)
         return result
 
 
@@ -439,6 +512,10 @@ def enqueue_account_plan_check(
     access_token = str(access_token or "").strip()
     if not access_token:
         return {"accepted": False, "busy": False, "error": "账号缺少 access_token"}
+    snapshot = db.get_account_token_snapshot(account_id, expected_email=email)
+    if snapshot is None or str(snapshot["access_token"] or "").strip() != access_token:
+        return {"accepted": False, "busy": False, "error": "账号 token 已变更或安全操作正在进行"}
+    token_generation = snapshot["token_generation"]
     if not _QUEUE_SLOTS.acquire(blocking=False):
         return {"accepted": False, "busy": False, "queue_full": True, "error": "套餐查询队列已满，请稍后重试"}
 
@@ -465,6 +542,7 @@ def enqueue_account_plan_check(
                 proxy_lane_id=proxy_lane_id,
                 lease_owner_id=f"plan-check:{account_id}",
                 timezone_offset_min=str(timezone_offset_min or "-"),
+                token_generation=token_generation,
             )
     except Exception as exc:  # noqa: BLE001
         with _EXECUTOR_LOCK:
@@ -479,7 +557,10 @@ def enqueue_account_plan_check(
             "checked_at": local_now().isoformat(timespec="seconds"),
             "error": f"套餐查询入队失败: {type(exc).__name__}: {str(exc)[:160]}",
         }
-        db.update_account_plan_check(acc_id=account_id, result=result)
+        db.update_account_plan_check(
+            acc_id=account_id, result=result, expected_email=email,
+            expected_token_generation=token_generation,
+        )
         return {"accepted": False, "busy": False, "error": result["error"]}
 
     future.add_done_callback(_on_plan_check_done)

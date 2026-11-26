@@ -493,11 +493,12 @@
   text-transform: uppercase;
 }
 
-.personal-info-result-table th:nth-child(1) { width: 25%; }
-.personal-info-result-table th:nth-child(2) { width: 18%; }
-.personal-info-result-table th:nth-child(3) { width: 15%; }
-.personal-info-result-table th:nth-child(4) { width: 30%; }
-.personal-info-result-table th:nth-child(5) { width: 12%; }
+.personal-info-results:not(.personal-info-codex-results) .personal-info-result-table th:nth-child(1) { width: 22%; }
+.personal-info-results:not(.personal-info-codex-results) .personal-info-result-table th:nth-child(2) { width: 14%; }
+.personal-info-results:not(.personal-info-codex-results) .personal-info-result-table th:nth-child(3) { width: 13%; }
+.personal-info-results:not(.personal-info-codex-results) .personal-info-result-table th:nth-child(4) { width: 12%; }
+.personal-info-results:not(.personal-info-codex-results) .personal-info-result-table th:nth-child(5) { width: 29%; }
+.personal-info-results:not(.personal-info-codex-results) .personal-info-result-table th:nth-child(6) { width: 10%; }
 
 .personal-info-result-table tbody tr:hover td {
   background: #fbfdff;
@@ -512,6 +513,22 @@
 .personal-info-result-detail {
   color: #64748b;
   line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.personal-info-diagnostic {
+  display: grid;
+  gap: 3px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid #e2e8f0;
+  color: #9f1239;
+}
+
+.personal-info-diagnostic code {
+  color: #be123c;
+  font: 10px/1.35 ui-monospace, Consolas, monospace;
 }
 
 .personal-info-result-status {

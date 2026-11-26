@@ -220,6 +220,40 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         self.assertEqual(headers["openai-sentinel-so-token"], "so-token")
         self.assertEqual(json.loads(body), {"code": "123456"})
 
+    def test_validate_email_otp_logs_submission_without_code(self):
+        session = _ProtocolSession()
+        code = "765432"
+
+        with self.assertLogs("core.openai_auth", level="INFO") as logged:
+            result = openai_auth.validate_email_otp(session, code)
+
+        self.assertEqual(json.loads(session.posts[-1][2]), {"code": code})
+        self.assertEqual(result["continue_url"], "/api/accounts/email-otp/send")
+        self.assertTrue(any("提交邮箱验证码" in entry for entry in logged.output))
+        self.assertFalse(any(code in entry for entry in logged.output))
+
+    def test_validate_email_otp_never_logs_or_raises_provider_body(self):
+        secret = "synthetic-secret-876543"
+        session = _ProtocolSession()
+        with patch.object(session, "post", return_value=_Response(
+            status_code=401, text=f"invalid code {secret}", payload={"error": {"code": "invalid"}},
+        )):
+            with self.assertLogs("core.openai_auth", level="INFO") as logged:
+                with self.assertRaises(openai_auth.EmailOtpInvalidError) as raised:
+                    openai_auth.validate_email_otp(session, "876543")
+        self.assertNotIn(secret, " ".join(logged.output))
+        self.assertNotIn(secret, str(raised.exception))
+
+    def test_validate_email_otp_never_logs_success_response_body(self):
+        session = _ProtocolSession()
+        secret = "synthetic-session-token"
+        payload = {"continue_url": f"https://example.invalid/callback?token={secret}"}
+        with patch.object(session, "post", return_value=_Response(payload=payload)):
+            with self.assertLogs("core.openai_auth", level="INFO") as logged:
+                result = openai_auth.validate_email_otp(session, "876543")
+        self.assertEqual(result, payload)
+        self.assertNotIn(secret, " ".join(logged.output))
+
     def test_sentinel_flow_selects_matching_sdk_context_and_sid(self):
         session = _ProtocolSession()
         captured = []

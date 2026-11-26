@@ -21,6 +21,7 @@ from threading import Timer
 from core import codex_retry_service, registration_service
 from webui.app import create_app
 from webui.auth import is_generated_code
+from webui.twofa_access_logging import install_twofa_status_poll_filter
 
 
 def _assert_listen_address_available(host: str, port: int) -> None:
@@ -84,6 +85,7 @@ def _setup_logging(verbose: bool) -> None:
         format="%(asctime)s [%(levelname)s] %(message)s",
         datefmt="%H:%M:%S",
     )
+    install_twofa_status_poll_filter(logging.getLogger("werkzeug"))
 
 
 def main() -> None:
@@ -120,16 +122,16 @@ def main() -> None:
     retry_recovery = codex_retry_service.reconcile_persisted_retrying_statuses()
     if retry_recovery["reset"]:
         logger.warning(
-            "已重置 %s 个没有活动 worker 的 Codex retrying 状态",
+            "Đã đặt lại %s trạng thái Codex retrying không có worker đang hoạt động",
             retry_recovery["reset"],
         )
     url = f"http://{'127.0.0.1' if args.host in ('0.0.0.0', '::') else args.host}:{args.port}"
-    logger.info(f"WebUI 已启动：{url}")
+    logger.info(f"WebUI đã khởi động: {url}")
     if is_generated_code():
         from webui.auth import expected_auth_code
-        logger.warning("未配置 WEBUI_AUTH_CODE/AUTH_CODE，已生成本次临时授权码：%s", expected_auth_code())
+        logger.warning("Chưa cấu hình WEBUI_AUTH_CODE/AUTH_CODE, đã tạo mã xác thực tạm thời cho lần chạy này: %s", expected_auth_code())
     if args.host in ("0.0.0.0", "::"):
-        logger.warning("已绑定到所有网卡，局域网内其他设备可访问。这是敏感工具，请确认网络环境可信。")
+        logger.warning("Đang lắng nghe trên mọi giao diện mạng; các thiết bị khác trong mạng LAN có thể truy cập. Đây là công cụ nhạy cảm, hãy đảm bảo mạng đáng tin cậy.")
 
     # 默认不自动打开浏览器；需要时显式传 --open-browser
     if args.open_browser:

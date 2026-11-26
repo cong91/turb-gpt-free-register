@@ -480,7 +480,7 @@ def poll_verification_code(
             elif api_code in (-1, -2):
                 last_error = f"api_code={api_code}"
                 logger.warning(
-                    "[GmailApiUrl] %s: 请求异常 %s，稍后重试 (%s)",
+                    "[GmailApiUrl] %s: Lỗi yêu cầu %s， sẽ thử lại sau (%s)",
                     account.email,
                     last_error,
                     log_context,
@@ -491,7 +491,7 @@ def poll_verification_code(
             raise
         except Exception as exc:  # noqa: BLE001 - transient polling errors are retriable.
             last_error = str(exc)
-            logger.warning("[GmailApiUrl] %s: 意外异常 %s (%s)", account.email, exc, log_context)
+            logger.warning("[GmailApiUrl] %s: Lỗi không mong đợi %s (%s)", account.email, exc, log_context)
 
         time.sleep(poll_interval)
 

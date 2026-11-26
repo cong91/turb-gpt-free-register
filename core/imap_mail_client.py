@@ -111,7 +111,7 @@ def _search_messages(mail, after_dt: datetime) -> list[dict]:
         try:
             messages.append(_msg_to_dict(email_lib.message_from_bytes(raw)))
         except (TypeError, ValueError, email_lib.errors.MessageError) as exc:
-            logger.debug("[IMAP] 邮件解析失败 id=%r: %s", message_id, exc)
+            logger.debug("[IMAP] Không thể phân tích thư id=%r: %s", message_id, exc)
     return messages
 
 
@@ -133,7 +133,7 @@ def fetch_latest_otp(
     after_dt = datetime.fromtimestamp(after_ts - 30, tz=timezone.utc)
     best_otp, best_ts, settle_until = None, 0.0, None
 
-    logger.info("[IMAP] 开始轮询 %s (%s:%s, SSL=%s)", email, account.server, account.port, account.use_ssl)
+    logger.info("[IMAP] Bắt đầu kiểm tra định kỳ %s (%s:%s, SSL=%s)", email, account.server, account.port, account.use_ssl)
     while time.time() < deadline:
         mail = None
         try:
@@ -164,7 +164,7 @@ def fetch_latest_otp(
                 ts = 0.0
             if ts and ts >= after_ts - 30 and ts >= best_ts and otp != best_otp:
                 best_otp, best_ts, settle_until = otp, ts, time.time() + settle
-                logger.info("[IMAP] 锁定候选 OTP=%s，等待 %ss settle", otp, settle)
+                logger.info("[IMAP] Đã chọn mã xác minh ứng viên，chờ %ss settle", settle)
             break
         if best_otp and settle_until is not None and time.time() >= settle_until:
             return best_otp

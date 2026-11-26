@@ -3,8 +3,9 @@ from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
 
 from core import (
-    account_export,
+    browser_chatgpt_session,
     browser_failure_policy,
+    chatgpt_session_auth,
     db,
     registration_flow,
     registration_service,
@@ -20,6 +21,8 @@ class _FakeClock:
 
     def time(self):
         return self.now
+
+    monotonic = time
 
     def sleep(self, seconds):
         self.now += seconds
@@ -37,35 +40,19 @@ def _original_session_timeout_error() -> RuntimeError:
 
 
 class FetchChatgptSessionFastFailTests(unittest.TestCase):
-    def test_fast_fail_false_keeps_polling_after_refresh(self):
-        """恢复轮询（fast_fail=False）刷新后仍持续 WARNING_BANNER 也不提前判死。"""
+    def test_persistent_banner_stops_after_polling_the_refreshed_page(self):
         clock = _FakeClock()
-        driver = Mock()
-        driver.current_url = "https://chatgpt.com/"
-        reads = {"count": 0}
+        driver = Mock(current_url="https://chatgpt.com/", page_load_timeout=45)
+        with (
+            patch.object(browser_chatgpt_session, "_read_chatgpt_session_once", return_value=_banner_response()) as read,
+            patch.object(browser_chatgpt_session, "_check_manual_stop"),
+            patch.object(browser_chatgpt_session, "time", clock),
+            self.assertRaises(RuntimeError) as ctx,
+        ):
+            browser_chatgpt_session._fetch_chatgpt_session(driver, timeout=40)
 
-        def _always_banner(_driver):
-            reads["count"] += 1
-            return _banner_response()
-
-        with patch.object(
-            registration_flow,
-            "_read_chatgpt_session_once",
-            side_effect=_always_banner,
-        ), patch.object(
-            registration_flow,
-            "_check_manual_stop",
-        ), patch.object(
-            registration_flow,
-            "time",
-            clock,
-        ), self.assertRaises(RuntimeError) as ctx:
-            registration_flow._fetch_chatgpt_session(driver, timeout=40)
-
-        self.assertIn("等待 /api/auth/session accessToken 超时", str(ctx.exception))
-        self.assertGreater(
-            reads["count"], registration_flow._SESSION_BANNER_REFRESH_AFTER + 1
-        )
+        self.assertTrue(registration_service._is_final_session_access_token_timeout(ctx.exception))
+        self.assertEqual(read.call_count, browser_chatgpt_session._SESSION_BANNER_REFRESH_AFTER * 2)
         driver.refresh.assert_called_once()
 
 
@@ -75,7 +62,7 @@ class RecoverChatgptSessionTests(unittest.TestCase):
         token = {"accessToken": "token-ok", "_http_status": 200}
 
         with patch.object(
-            registration_flow,
+            roxy_registration,
             "_fetch_chatgpt_session",
             side_effect=[
                 RuntimeError("poll fail 1"),
@@ -84,11 +71,11 @@ class RecoverChatgptSessionTests(unittest.TestCase):
                 token,
             ],
         ), patch.object(
-            registration_flow, "_check_manual_stop"
+            roxy_registration, "_check_manual_stop"
         ), patch.object(
-            registration_flow, "time", _FakeClock()
+            roxy_registration, "time", _FakeClock()
         ), patch(
-            "core.account_export.reauth_login_after_session_timeout"
+            "core.chatgpt_session_auth.reauth_login_after_session_timeout"
         ) as reauth:
             result = roxy_registration._recover_chatgpt_session(
                 driver, "user@example.com", RuntimeError("original")
@@ -104,15 +91,15 @@ class RecoverChatgptSessionTests(unittest.TestCase):
         original = _original_session_timeout_error()
 
         with patch.object(
-            registration_flow,
+            roxy_registration,
             "_fetch_chatgpt_session",
             side_effect=RuntimeError("poll fail"),
         ), patch.object(
-            registration_flow, "_check_manual_stop"
+            roxy_registration, "_check_manual_stop"
         ), patch.object(
-            registration_flow, "time", _FakeClock()
+            roxy_registration, "time", _FakeClock()
         ), patch(
-            "core.account_export.reauth_login_after_session_timeout",
+            "core.chatgpt_session_auth.reauth_login_after_session_timeout",
             side_effect=RuntimeError("re-auth 未进入 email-verification 页面"),
         ), self.assertRaises(RuntimeError) as ctx:
             roxy_registration._recover_chatgpt_session(driver, "user@example.com", original)
@@ -127,15 +114,15 @@ class RecoverChatgptSessionTests(unittest.TestCase):
         original = _original_session_timeout_error()
 
         with patch.object(
-            registration_flow,
+            roxy_registration,
             "_fetch_chatgpt_session",
             side_effect=RuntimeError("still no token"),
         ), patch.object(
-            registration_flow, "_check_manual_stop"
+            roxy_registration, "_check_manual_stop"
         ), patch.object(
-            registration_flow, "time", _FakeClock()
+            roxy_registration, "time", _FakeClock()
         ), patch(
-            "core.account_export.reauth_login_after_session_timeout"
+            "core.chatgpt_session_auth.reauth_login_after_session_timeout"
         ), self.assertRaises(RuntimeError) as ctx:
             roxy_registration._recover_chatgpt_session(driver, "user@example.com", original)
 
@@ -150,19 +137,19 @@ class ReauthLoginAfterSessionTimeoutTests(unittest.TestCase):
         session = Mock()
 
         with patch.object(
-            account_export,
+            chatgpt_session_auth,
             "_trigger_reauth",
             return_value="https://auth.openai.com/authorize?x=1",
         ) as trigger, patch.object(
-            account_export,
+            chatgpt_session_auth,
             "_follow_reauth",
             return_value="https://auth.openai.com/email-verification",
         ), patch.object(
-            account_export,
+            chatgpt_session_auth,
             "_validate_reauth_otp",
             return_value="https://chatgpt.com/api/auth/callback?code=1",
         ) as validate, patch.object(
-            account_export, "_resend_reauth_otp"
+            chatgpt_session_auth, "_resend_reauth_otp"
         ) as resend, patch(
             "core.email_provider.wait_for_otp", return_value="123456"
         ) as wait_otp, patch(
@@ -170,9 +157,9 @@ class ReauthLoginAfterSessionTimeoutTests(unittest.TestCase):
         ), patch(
             "core.email_provider.acknowledge_verification_code"
         ) as acknowledge, patch.object(
-            account_export, "human_delay"
+            chatgpt_session_auth, "human_delay"
         ):
-            account_export.reauth_login_after_session_timeout(session, "user@example.com")
+            chatgpt_session_auth.reauth_login_after_session_timeout(session, "user@example.com")
 
         trigger.assert_called_once_with(session, "user@example.com")
         resend.assert_not_called()
@@ -194,24 +181,24 @@ class ReauthLoginAfterSessionTimeoutTests(unittest.TestCase):
         session = Mock()
 
         with patch.object(
-            account_export,
+            chatgpt_session_auth,
             "_trigger_reauth",
             return_value="https://auth.openai.com/authorize?x=1",
         ) as trigger, patch.object(
-            account_export,
+            chatgpt_session_auth,
             "_follow_reauth",
             side_effect=[
                 RuntimeError("re-auth 未进入 email-verification 页面: x"),
                 "https://auth.openai.com/email-verification",
             ],
         ), patch.object(
-            account_export,
+            chatgpt_session_auth,
             "_validate_reauth_otp",
             return_value="https://chatgpt.com/api/auth/callback?code=1",
         ), patch.object(
-            account_export, "_resend_reauth_otp"
+            chatgpt_session_auth, "_resend_reauth_otp"
         ) as resend, patch.object(
-            account_export, "_reset_reauth_context"
+            chatgpt_session_auth, "_reset_reauth_context"
         ) as reset, patch(
             "core.email_provider.wait_for_otp", return_value="654321"
         ), patch(
@@ -219,9 +206,9 @@ class ReauthLoginAfterSessionTimeoutTests(unittest.TestCase):
         ), patch(
             "core.email_provider.acknowledge_verification_code"
         ), patch.object(
-            account_export, "human_delay"
+            chatgpt_session_auth, "human_delay"
         ):
-            account_export.reauth_login_after_session_timeout(session, "user@example.com")
+            chatgpt_session_auth.reauth_login_after_session_timeout(session, "user@example.com")
 
         self.assertEqual(trigger.call_count, 2)
         resend.assert_called_once_with(session)
@@ -441,8 +428,10 @@ class AboutYouCheckpointTests(unittest.TestCase):
             ("core.registration_network_identity.probe_browser_geo", {"return_value": {}}),
             ("core.registration_network_identity.probe_browser_public_ip", {"return_value": "1.2.3.4"}),
             ("core.roxy_registration._center_browser_window", {}),
-            ("core.browser_page_actions._safe_get", {}),
-            ("core.browser_page_actions._page_warmup", {}),
+            ("core.roxy_registration.post_register_dwell", {}),
+            ("core.roxy_registration.snapshot_verification_code", {"return_value": None}),
+            ("core.registration_flow._safe_get", {}),
+            ("core.registration_flow._page_warmup", {}),
             ("core.registration_flow._maybe_accept", {}),
             ("core.registration_flow._check_manual_stop", {}),
             ("core.registration_flow.human_delay", {}),
@@ -450,16 +439,43 @@ class AboutYouCheckpointTests(unittest.TestCase):
             ("core.registration_flow._fill_password_page_if_present", {"return_value": "Secret123!"}),
             ("core.roxy_registration._complete_email_otp", {}),
             ("core.registration_flow._complete_profile_page", {"return_value": True}),
-            ("core.registration_flow._read_chatgpt_session_once", {"side_effect": _original_session_timeout_error()}),
+            ("core.registration_flow._fetch_chatgpt_session", {"side_effect": _original_session_timeout_error()}),
+            ("core.registration_flow.resolve_email_source", {"return_value": "gmail_api_url"}),
             ("core.roxy_registration.resolve_email_source", {"return_value": "gmail_api_url"}),
-            ("core.registration_flow.checkpoint_account_data", {"return_value": 7}),
+            ("core.roxy_registration.human_delay", {}),
+            ("core.roxy_registration._cfg.ROXY_LOCAL_ASSET_CACHE_ENABLED", {"new": False}),
+            ("core.email_provider.release_email", {}),
+            ("core.account_persistence.checkpoint_account_data", {"return_value": 7}),
             ("core.roxy_registration.acquire_email_after_input", {"side_effect": lambda value: value}),
-            ("core.account_export.setup_2fa_for_registration", {"return_value": "TOTPSECRET"}),
-            ("core.roxy_registration.db.update_account_2fa", {}),
+            ("core.twofa_setup.setup_2fa", {"return_value": "TOTPSECRET"}),
+            ("core.roxy_registration.db.get_account", {"side_effect": [
+                {
+                    "id": 7, "email": "user@example.com", "registration_password": "Secret123!",
+                    "twofa_generation": None, "credential_generation": "credential-generation",
+                },
+                {
+                    "id": 7, "email": "user@example.com", "registration_password": "Secret123!",
+                    "twofa_generation": "setup-generation", "credential_generation": "credential-generation",
+                },
+            ]}),
+            ("core.roxy_registration.db.claim_twofa_change", {"return_value": {
+                "account_id": 7, "created": False, "generation": "setup-generation",
+            }}),
+            ("core.roxy_registration.db.finish_twofa_setup", {"return_value": True}),
+            ("core.roxy_registration.db.update_twofa_setup_metadata", {"return_value": True}),
+            ("core.roxy_registration.db.finalize_twofa_setup", {"return_value": True}),
+            ("core.roxy_registration.db.release_twofa_change", {"return_value": True}),
+            ("core.account_save_metadata.prepare_account_save_metadata", {"return_value": {
+                "extra": {"user": {}, "account": {}, "expires": None, "registration_password": "Secret123!"},
+                "source_cdk": None, "account_locale": None, "account_country": None,
+                "account_locale_source": None,
+            }}),
+            ("core.account_archive._append_batch_archive", {}),
+            ("core.email_provider.mark_email_consumed", {}),
         ):
             stack.enter_context(patch(target, **kwargs))
         stack.enter_context(recover_patch)
-        checkpoint = stack.enter_context(patch("core.registration_flow.checkpoint_account_data", return_value=7))
+        checkpoint = stack.enter_context(patch("core.account_persistence.checkpoint_account_data", return_value=7))
         result = roxy_registration.run_roxy_registration(
             email="user@example.com", name="Test", birthday="1990-01-01",
         )

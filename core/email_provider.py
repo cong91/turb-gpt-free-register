@@ -404,7 +404,7 @@ def parse_email_sources(value=None) -> list[str]:
         if not s:
             continue
         if s not in _VALID_SOURCES:
-            logger.warning(f"[EmailProvider] 未知邮箱来源 {s!r}，已忽略")
+            logger.warning(f"[EmailProvider] Nguồn hộp thư không xác định {s!r}， đã bỏ qua")
             continue
         if s not in out:
             out.append(s)
@@ -565,11 +565,11 @@ def acquire_email(
                 gmail_api_url_batch_id=gmail_api_url_batch_id,
                 gmail_api_url_aliases_per_source=gmail_api_url_aliases_per_source,
             )
-            logger.info(f"[EmailProvider] 使用邮箱来源: {source}, email={email}")
+            logger.info(f"[EmailProvider] Đang dùng nguồn hộp thư: {source}, email={email}")
             return email
         except Exception as exc:  # noqa: BLE001 - try the next configured provider.
             last_exc = exc
-            logger.warning(f"[EmailProvider] 来源 {source} 领取邮箱失败: {type(exc).__name__}: {exc}")
+            logger.warning(f"[EmailProvider] Nguồn {source}  không thể cấp hộp thư: {type(exc).__name__}: {exc}")
             continue
     raise RuntimeError(f"所有邮箱来源均领取失败: {sources}; last={last_exc}") from last_exc
 
@@ -591,7 +591,7 @@ def acquire_email_after_input(email: str | None = None) -> str:
     allocated = str(acquire_email() or "").strip()
     if not allocated:
         raise RuntimeError("邮箱服务返回了空邮箱地址")
-    logger.info("[EmailProvider] 已找到邮箱输入框，开始分配邮箱: %s", allocated)
+    logger.info("[EmailProvider] Đã tìm thấy ô nhập email， bắt đầu cấp hộp thư: %s", allocated)
     return allocated
 
 
@@ -1048,7 +1048,7 @@ def release_email_if_unconsumed(
         changed = True
 
     if changed:
-        logger.info("[EmailProvider] 已回收未消耗邮箱: source=%s, email=%s", source, email)
+        logger.info("[EmailProvider] Đã thu hồi hộp thư chưa sử dụng: source=%s, email=%s", source, email)
     return changed
 
 

@@ -67,7 +67,7 @@ def reserve(email: str) -> bool:
             terminal_status = status in {"stopped", "failed", "success", "deactivated", "skipped", "cancelled"}
             if ((not alive) and (status != "retrying" or age > 15 * 60)) or (terminal_status and (stop_req or age > 30)):
                 logger.warning(
-                    "[Codex 补跑] 清理脏占位：email=%s status=%s thread_id=%s alive=%s stop_requested=%s age=%.1fs",
+                    "[Codex chạy lại] Dọn mục giữ chỗ không còn hợp lệ：email=%s status=%s thread_id=%s alive=%s stop_requested=%s age=%.1fs",
                     email, status or "-", thread_id or "-", alive, stop_req, age,
                 )
                 _clear_state_locked(key)
@@ -192,7 +192,7 @@ def request_stop(email: str) -> dict:
                     except Exception:  # noqa: BLE001
                         status = ""
                     if status == "stopped":
-                        logger.warning("[Codex 补跑] 停止后延迟释放占位：email=%s thread_id=%s", email, thread_id or "-")
+                        logger.warning("[Codex chạy lại] Giải phóng mục giữ chỗ sau một khoảng chờ kể từ khi dừng：email=%s thread_id=%s", email, thread_id or "-")
                         _clear_state_locked(key)
 
         threading.Thread(target=_delayed_release, name=f"codex-stop-release-{key}", daemon=True).start()
@@ -204,7 +204,7 @@ def request_stop(email: str) -> dict:
         with p.open("a", encoding="utf-8") as f:
             f.write(f"{_dt.now(tz=timezone.utc).astimezone().replace(tzinfo=None).strftime('%H:%M:%S')} [WARNING] [Codex 补跑] 用户手动停止，已发送停止信号 injected={injected}\n")
     except Exception:
-        logger.exception("写入 Codex 停止日志失败")
+        logger.exception("Không thể ghi Codex nhật ký dừng")
     return {"ok": True, "message": "已发送停止信号", "state": "stopped", "running": True, "injected": injected}
 
 
@@ -254,18 +254,18 @@ def run_worker(
             from config import codex as codex_cfg
             from config import roxybrowser as roxy_cfg
             logger.info(
-                "[Codex 补跑] 已热加载配置：CODEX_OAUTH_DRIVER=%s SMS_PROVIDER=%s ROXY_OPEN_HEADLESS=%s ROXY_KEEP_BROWSER_OPEN=%s",
+                "[Codex chạy lại] Đã nạp lại cấu hình khi đang chạy：CODEX_OAUTH_DRIVER=%s SMS_PROVIDER=%s ROXY_OPEN_HEADLESS=%s ROXY_KEEP_BROWSER_OPEN=%s",
                 getattr(codex_cfg, "CODEX_OAUTH_DRIVER", ""),
                 getattr(codex_cfg, "SMS_PROVIDER", ""),
                 getattr(roxy_cfg, "ROXY_OPEN_HEADLESS", ""),
                 getattr(roxy_cfg, "ROXY_KEEP_BROWSER_OPEN", ""),
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[Codex 补跑] 配置热加载失败，将继续使用当前内存配置：%s: %s", type(exc).__name__, exc)
+            logger.warning("[Codex chạy lại] Không thể nạp lại cấu hình， tiếp tục dùng cấu hình hiện có trong bộ nhớ：%s: %s", type(exc).__name__, exc)
 
         if batch_label:
-            logger.info("[Codex 补跑] 批量任务：%s", batch_label)
-        logger.info("[Codex 补跑] 开始：%s", email)
+            logger.info("[Codex chạy lại] Tác vụ hàng loạt：%s", batch_label)
+        logger.info("[Codex chạy lại] Bắt đầu：%s", email)
         check_stop_requested(email)
         account = db.get_account_by_email(email)
         # Retry is an independent OAuth attempt. It must never restore the
@@ -283,9 +283,9 @@ def run_worker(
             from core.codex_login_credentials import CodexLoginCredentials
 
             oauth_kwargs["credentials"] = CodexLoginCredentials.from_account(account)
-            logger.info("[Codex 补跑] 阶段说明：获取授权地址 → 密码登录 → authenticator 2FA → 手机验证 → 捕获 callback → 提交/保存凭证")
+            logger.info("[Codex chạy lại] Các bước： lấy URL ủy quyền → đăng nhập bằng mật khẩu → authenticator 2FA → xác minh số điện thoại → nhận callback → gửi/lưu thông tin xác thực")
         else:
-            logger.info("[Codex 补跑] 阶段说明：获取授权地址 → 登录邮箱 → 邮箱 OTP → 手机验证 → 捕获 callback → 提交/保存凭证")
+            logger.info("[Codex chạy lại] Các bước： lấy URL ủy quyền → đăng nhập bằng email → xác minh email bằng OTP → xác minh số điện thoại → nhận callback → gửi/lưu thông tin xác thực")
         from config import codex as codex_cfg
         max_attempts = max(1, int(getattr(codex_cfg, "CODEX_RETRY_NETWORK_ATTEMPTS", 2) or 2))
         retry_delay = max(0.0, float(getattr(codex_cfg, "CODEX_RETRY_NETWORK_DELAY", 3.0) or 3.0))
@@ -314,18 +314,18 @@ def run_worker(
                     oauth_kwargs["proxy"] = active_proxy
                     if network_mode == "rotating_proxy":
                         logger.info(
-                            "[Codex 补跑] 使用 rotating proxy lease，lane=%s",
+                            "[Codex chạy lại] Dùng rotating proxy lease，lane=%s",
                             proxy_lane_id if proxy_lane_id is not None else "thread",
                         )
                     elif network_mode == "nordvpn_wireguard":
-                        logger.info("[Codex 补跑] 使用 NordVPN WireGuard SOCKS5 lease，OAuth 不使用 PROXY_POOL")
+                        logger.info("[Codex chạy lại] Dùng NordVPN WireGuard SOCKS5 lease，OAuth không dùng PROXY_POOL")
                 result = run_codex_oauth(email, **oauth_kwargs)
                 for attempt in range(2, max_attempts + 1):
                     if not _is_retryable_browser_network_result(result):
                         break
                     check_stop_requested(email)
                     logger.warning(
-                        "[Codex 补跑] 浏览器临时网络错误，重新开启 OAuth：attempt=%s/%s delay=%.1fs error=%s",
+                        "[Codex chạy lại] Lỗi mạng tạm thời trong trình duyệt， khởi động lại OAuth：attempt=%s/%s delay=%.1fs error=%s",
                         attempt,
                         max_attempts,
                         retry_delay,
@@ -336,39 +336,39 @@ def run_worker(
                     result = run_codex_oauth(email, **oauth_kwargs)
         check_stop_requested(email)
         logger.info(
-            "[Codex 补跑] 结果：status=%s ok=%s file=%s callback=%s",
+            "[Codex chạy lại] Kết quả：status=%s ok=%s file=%s callback=%s",
             result.get("status"), result.get("ok"), result.get("file_path"), result.get("callback_url"),
         )
         result_status = result.get("status", "failed")
         if result.get("ok"):
             db.update_account_codex_status(email, "success", None)
-            logger.info("[Codex 补跑] %s 成功", email)
+            logger.info("[Codex chạy lại] %s thành công", email)
         elif result_status == "deactivated":
             db.update_account_codex_status(email, "deactivated", result.get("message"))
             logger.warning("[Codex Chạy bù] %s: %s", email, result.get("message") or "Tài khoản OpenAI không khả dụng")
         else:
             db.update_account_codex_status(email, result_status, result.get("message"))
-            logger.warning("[Codex 补跑] %s 失败: %s", email, result.get("message"))
+            logger.warning("[Codex chạy lại] %s thất bại: %s", email, result.get("message"))
         return result
     except CodexRetryStopped as exc:
         result = {"status": "stopped", "ok": False, "message": str(exc) or "用户手动停止 Codex 补跑"}
         db.update_account_codex_status(email, "stopped", result["message"])
-        logger.warning("[Codex 补跑] %s 已停止: %s", email, result["message"])
+        logger.warning("[Codex chạy lại] %s đã dừng: %s", email, result["message"])
         return result
     except Exception as exc:
         if is_stop_requested(email):
             result = {"status": "stopped", "ok": False, "message": "用户手动停止 Codex 补跑"}
             db.update_account_codex_status(email, "stopped", result["message"])
-            logger.warning("[Codex 补跑] %s 已停止", email)
+            logger.warning("[Codex chạy lại] %s đã dừng", email)
             return result
         result = {"status": "failed", "ok": False, "message": f"{type(exc).__name__}: {exc}"}
         db.update_account_codex_status(email, "failed", result["message"])
-        logger.exception("[Codex 补跑] %s 异常", email)
-        logger.error("[Codex 补跑] 已结束：异常失败")
+        logger.exception("[Codex chạy lại] %s gặp lỗi", email)
+        logger.error("[Codex chạy lại] Đã kết thúc： thất bại do lỗi")
         return result
     finally:
         try:
-            logger.info("[Codex 补跑] 结束：%s", email)
+            logger.info("[Codex chạy lại] Kết thúc：%s", email)
             if fh is not None:
                 root_logger.removeHandler(fh)
                 fh.close()

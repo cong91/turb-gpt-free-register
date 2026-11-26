@@ -10,8 +10,74 @@ from core import (
     registration_flow,
     roxy_registration,
 )
-from core.account_export import BrowserPageTransport
+from core.browser_transport import BrowserPageTransport
 from core.openai_auth import AccountUnusableError
+
+
+def _patch_owned_twofa_setup(
+    stack, module: str, *, email: str, account_id: int, password: str,
+    setup_side_effect=None, setup_return_value="JBSWY3DPEHPK3PXP",
+):
+    generation = "setup-generation"
+    credential_generation = "credential-generation"
+    stack.enter_context(patch(
+        f"{module}.db.get_account",
+        side_effect=[
+            {
+                "id": account_id,
+                "email": email,
+                "registration_password": password,
+                "twofa_generation": "initial-generation",
+                "credential_generation": credential_generation,
+            },
+            {
+                "id": account_id,
+                "email": email,
+                "registration_password": password,
+                "twofa_generation": generation,
+                "credential_generation": credential_generation,
+            },
+        ],
+    ))
+    claim = stack.enter_context(patch(
+        f"{module}.db.claim_twofa_change",
+        return_value={"account_id": account_id, "created": False, "generation": generation},
+    ))
+    setup_kwargs = (
+        {"side_effect": setup_side_effect}
+        if setup_side_effect is not None
+        else {"return_value": "JBSWY3DPEHPK3PXP"}
+    )
+    setup = stack.enter_context(patch("core.twofa_setup.setup_2fa", **setup_kwargs))
+    finish = stack.enter_context(patch(f"{module}.db.finish_twofa_setup", return_value=True))
+    metadata = stack.enter_context(patch(f"{module}.db.update_twofa_setup_metadata", return_value=True))
+    finalize = stack.enter_context(patch(f"{module}.db.finalize_twofa_setup", return_value=True))
+    release = stack.enter_context(patch(f"{module}.db.release_twofa_change", return_value=True))
+    stack.enter_context(patch(f"{module}.resolve_email_source", return_value="outlook"))
+    stack.enter_context(patch(f"{module}.human_delay"))
+    stack.enter_context(patch(
+        "core.account_save_metadata.prepare_account_save_metadata",
+        return_value={
+            "extra": {
+                "user": {}, "account": {}, "expires": None,
+                "registration_password": password,
+            },
+            "source_cdk": None,
+            "account_locale": None,
+            "account_country": None,
+            "account_locale_source": None,
+        },
+    ))
+    stack.enter_context(patch("core.account_archive._append_batch_archive"))
+    stack.enter_context(patch("core.email_provider.mark_email_consumed"))
+    return {
+        "setup": setup,
+        "claim": claim,
+        "finish": finish,
+        "metadata": metadata,
+        "finalize": finalize,
+        "release": release,
+    }
 
 
 class ForcePasswordFlowTests(unittest.TestCase):
@@ -28,9 +94,22 @@ class ForcePasswordFlowTests(unittest.TestCase):
             patch("config.register.AUTO_PAY153_FOR_FREE_TRIAL_AFTER_REGISTER", False)
         )
         self._config_patches.enter_context(patch("config.codex.ENABLE_CODEX_AUTO", False))
-        self._config_patches.enter_context(
-            patch("core.account_export.post_register_dwell")
-        )
+        self._config_patches.enter_context(patch.object(cloakbrowser_registration, "post_register_dwell"))
+        self._config_patches.enter_context(patch.object(roxy_registration, "post_register_dwell"))
+        self._config_patches.enter_context(patch.object(roxy_registration._cfg, "ROXY_LOCAL_ASSET_CACHE_ENABLED", False))
+        self._config_patches.enter_context(patch("config.humanize.ENABLE_HUMANIZE_DELAY", False))
+        # The browser and provider are synthetic; keep their background work out of these tests.
+        for target in (
+            "core.registration_flow._safe_get",
+            "core.registration_flow._page_warmup",
+            "core.cloakbrowser_registration._after_cloak_profile_submit",
+            "core.cloakbrowser_registration.acknowledge_verification_code",
+            "core.email_provider.release_email",
+        ):
+            self._config_patches.enter_context(patch(target))
+        for module in (registration_flow, cloakbrowser_registration, roxy_registration):
+            self._config_patches.enter_context(patch.object(module, "snapshot_verification_code", return_value=None))
+            self._config_patches.enter_context(patch.object(module, "resolve_email_source", return_value="outlook"))
         self.addCleanup(self._config_patches.close)
 
     def test_password_submit_error_never_falls_through_to_otp(self):
@@ -109,18 +188,21 @@ class ForcePasswordFlowTests(unittest.TestCase):
             stack.enter_context(patch("core.cloakbrowser_registration._type_otp"))
             stack.enter_context(patch("core.cloakbrowser_registration._click_continue"))
             stack.enter_context(patch("core.cloakbrowser_registration._wait_after_email_otp_submit", return_value="accepted"))
-            stack.enter_context(patch("core.registration_flow.checkpoint_account_data", return_value=7))
-            setup_2fa = stack.enter_context(
-                patch("core.account_export.setup_2fa_for_registration", return_value="JBSWY3DPEHPK3PXP")
+            stack.enter_context(patch("core.account_persistence.checkpoint_account_data", return_value=7))
+            lifecycle = _patch_owned_twofa_setup(
+                stack,
+                "core.cloakbrowser_registration",
+                email="user@example.com",
+                account_id=7,
+                password="Secret123!",
             )
-            stack.enter_context(patch("core.cloakbrowser_registration.db.update_account_2fa"))
+            setup_2fa = lifecycle["setup"]
             stack.enter_context(patch("core.registration_auto_codex.run_registration_auto_codex", side_effect=run_auto_codex))
             run_codex = stack.enter_context(
-                patch("core.roxy_codex_oauth.run_roxy_codex_oauth", return_value={"ok": True, "status": "success"})
+                patch("core.codex_oauth.run_codex_oauth", return_value={"ok": True, "status": "success"})
             )
-            stack.enter_context(patch("core.cloakbrowser_registration.save_account_data", return_value=8))
+            stack.enter_context(patch("core.account_persistence.save_account_data", return_value=8))
             stack.enter_context(patch("core.registration_flow.resolve_email_source", return_value="outlook"))
-            stack.enter_context(patch("core.account_export.post_register_dwell"))
             stack.enter_context(patch("core.registration_flow.human_delay"))
             stack.enter_context(patch("core.cloakbrowser_registration._cfg.CLOAK_KEEP_BROWSER_OPEN", True))
             result = cloakbrowser_registration.run_cloak_registration(
@@ -212,10 +294,9 @@ class ForcePasswordFlowTests(unittest.TestCase):
             patch("core.cloakbrowser_registration._clear_otp_inputs"), \
             patch("core.cloakbrowser_registration._type_otp"), \
             patch("core.cloakbrowser_registration._click_continue"), \
-            patch("core.registration_flow.checkpoint_account_data", return_value=7), \
-            patch("core.cloakbrowser_registration.save_account_data", return_value=7), \
+            patch("core.account_persistence.checkpoint_account_data", return_value=7), \
+            patch("core.account_persistence.save_account_data", return_value=7), \
             patch("core.registration_flow.resolve_email_source", return_value="paymesh"), \
-            patch("core.account_export.post_register_dwell"), \
             patch("core.registration_flow.human_delay"), \
             patch("core.cloakbrowser_registration._cfg.CLOAK_KEEP_BROWSER_OPEN", True):
             result = cloakbrowser_registration.run_cloak_registration(
@@ -256,10 +337,9 @@ class ForcePasswordFlowTests(unittest.TestCase):
             stack.enter_context(patch("core.cloakbrowser_registration._clear_otp_inputs"))
             stack.enter_context(patch("core.cloakbrowser_registration._type_otp"))
             stack.enter_context(patch("core.cloakbrowser_registration._click_continue"))
-            stack.enter_context(patch("core.registration_flow.checkpoint_account_data", return_value=7))
-            stack.enter_context(patch("core.cloakbrowser_registration.save_account_data", return_value=7))
+            stack.enter_context(patch("core.account_persistence.checkpoint_account_data", return_value=7))
+            stack.enter_context(patch("core.account_persistence.save_account_data", return_value=7))
             stack.enter_context(patch("core.registration_flow.resolve_email_source", return_value="paymesh"))
-            stack.enter_context(patch("core.account_export.post_register_dwell"))
             stack.enter_context(patch("core.registration_flow.human_delay"))
             stack.enter_context(patch("core.cloakbrowser_registration._cfg.CLOAK_KEEP_BROWSER_OPEN", True))
             result = cloakbrowser_registration.run_cloak_registration(
@@ -291,17 +371,9 @@ class ForcePasswordFlowTests(unittest.TestCase):
         release_email.assert_called_once()
         self.assertEqual(release_email.call_args.kwargs["status"], "disabled")
 
-    def test_cloak_twofa_failure_restarts_browser_and_reauthenticates(self):
+    def test_cloak_twofa_failure_fails_closed_before_enrollment(self):
         driver = Mock()
         opened = SimpleNamespace(profile_id="cloak-test", raw={})
-        recovery = {
-            "ok": True,
-            "email": "user@example.com",
-            "account_id": 7,
-            "access_token": "re-auth-token",
-            "totp_secret": "TOTPSECRET",
-            "codex": {"ok": True, "status": "skipped"},
-        }
 
         with ExitStack() as stack:
             stack.enter_context(patch("core.cloakbrowser_registration.build_cloak_driver", return_value=(driver, opened)))
@@ -312,51 +384,38 @@ class ForcePasswordFlowTests(unittest.TestCase):
             stack.enter_context(patch("core.registration_flow._submit_email_and_wait_next", return_value="password"))
             stack.enter_context(patch("core.registration_flow._fill_password_page_if_present", return_value="Secret123!"))
             stack.enter_context(patch("core.registration_flow._complete_profile_page", return_value=True))
-            stack.enter_context(
-                patch(
-                    "core.registration_flow._fetch_chatgpt_session",
-                    return_value={"accessToken": "tok", "user": {}, "account": {}},
-                )
-            )
+            stack.enter_context(patch(
+                "core.registration_flow._fetch_chatgpt_session",
+                return_value={"accessToken": "tok", "user": {}, "account": {}},
+            ))
             stack.enter_context(patch("core.cloakbrowser_registration.wait_for_otp", return_value="123456"))
             stack.enter_context(patch("core.cloakbrowser_registration.snapshot_verification_code", return_value=None))
             stack.enter_context(patch("core.cloakbrowser_registration._clear_otp_inputs"))
             stack.enter_context(patch("core.cloakbrowser_registration._type_otp"))
             stack.enter_context(patch("core.cloakbrowser_registration._click_continue"))
             stack.enter_context(patch("core.cloakbrowser_registration._wait_after_email_otp_submit", return_value="accepted"))
-            stack.enter_context(patch("core.registration_flow.checkpoint_account_data", return_value=7))
-            stack.enter_context(
-                patch(
-                    "core.account_export.setup_2fa_for_registration",
-                    side_effect=RuntimeError("re-auth retry exhausted"),
-                )
+            stack.enter_context(patch("core.account_persistence.checkpoint_account_data", return_value=7))
+            lifecycle = _patch_owned_twofa_setup(
+                stack,
+                "core.cloakbrowser_registration",
+                email="user@example.com",
+                account_id=7,
+                password="Secret123!",
+                setup_side_effect=RuntimeError("re-auth retry exhausted"),
             )
-            stack.enter_context(patch("core.cloakbrowser_registration.db.update_account_2fa"))
-            run_retry = stack.enter_context(
-                patch("core.browser_twofa_retry.run_twofa_retry", return_value=recovery)
-            )
-            stack.enter_context(patch("core.registration_flow.resolve_email_source", return_value="gmail_api_url"))
-            stack.enter_context(patch("core.registration_flow.human_delay"))
-            stack.enter_context(patch("core.account_export.post_register_dwell"))
             result = cloakbrowser_registration.run_cloak_registration(
                 email="user@example.com", name="Test", birthday="1990-01-01",
             )
 
-        self.assertTrue(result["success"])
-        self.assertEqual(result["twofa_status"], "active")
-        driver.quit.assert_called_once_with()
-        run_retry.assert_called_once_with(
-            {
-                "id": 7,
-                "email": "user@example.com",
-                "registration_password": "Secret123!",
-                "access_token": "tok",
-                "proxy_used": None,
-            },
-            max_attempts=3,
-            browser_restart_attempts=3,
-            proxy=None,
-        )
+        self.assertFalse(result["success"])
+        self.assertEqual(result["twofa_status"], "failed")
+        self.assertIsNone(result["totp_secret"])
+        self.assertIn("re-auth retry exhausted", result["twofa_error"])
+        lifecycle["setup"].assert_called_once()
+        lifecycle["release"].assert_called_once()
+        lifecycle["finish"].assert_not_called()
+        lifecycle["metadata"].assert_not_called()
+        lifecycle["finalize"].assert_not_called()
 
     @patch("core.roxy_registration._twofa_cfg.ENABLE_2FA", False)
     @patch("core.registration_flow._fill_password_page_if_present", return_value="Secret123!")
@@ -367,9 +426,9 @@ class ForcePasswordFlowTests(unittest.TestCase):
     @patch("core.registration_flow._maybe_accept")
     @patch("core.roxy_registration._center_browser_window")
     @patch("core.roxy_registration._check_manual_stop")
-    @patch("core.roxy_registration.save_account_data")
+    @patch("core.account_persistence.save_account_data")
     @patch("core.roxy_registration.resolve_email_source", return_value="paymesh")
-    @patch("core.registration_flow.checkpoint_account_data", return_value=7)
+    @patch("core.account_persistence.checkpoint_account_data", return_value=7)
     @patch("core.registration_flow._fetch_chatgpt_session", return_value={"accessToken": "tok", "user": {}, "account": {}})
     @patch("core.registration_flow._complete_profile_page", return_value=True)
     @patch("core.roxy_registration._complete_email_otp", return_value="accepted")
@@ -404,7 +463,30 @@ class ForcePasswordFlowTests(unittest.TestCase):
         self.assertFalse(_save.call_args.kwargs["auto_plan_check"])
 
     @patch("core.registration_auto_pay153.enqueue_registration_auto_pay153")
-    @patch("core.db.update_account_2fa")
+    @patch("core.roxy_registration.db.release_twofa_change", return_value=True)
+    @patch(
+        "core.roxy_registration.db.claim_twofa_change",
+        return_value={"account_id": 7, "created": False, "generation": "setup-generation"},
+    )
+    @patch(
+        "core.roxy_registration.db.get_account",
+        side_effect=[
+            {
+                "id": 7,
+                "email": "user@example.com",
+                "registration_password": "Secret123!",
+                "twofa_generation": None,
+                "credential_generation": "credential-generation",
+            },
+            {
+                "id": 7,
+                "email": "user@example.com",
+                "registration_password": "Secret123!",
+                "twofa_generation": "setup-generation",
+                "credential_generation": "credential-generation",
+            },
+        ],
+    )
     @patch(
         "core.browser_twofa_retry.run_twofa_retry",
         return_value={
@@ -417,7 +499,7 @@ class ForcePasswordFlowTests(unittest.TestCase):
         },
     )
     @patch(
-        "core.account_export.setup_2fa_for_registration",
+        "core.twofa_setup.setup_2fa",
         side_effect=RuntimeError("re-auth 未进入 email-verification 页面: rate_limit_exceeded"),
     )
     @patch("core.roxy_registration._twofa_cfg.ENABLE_2FA", True)
@@ -429,9 +511,9 @@ class ForcePasswordFlowTests(unittest.TestCase):
     @patch("core.registration_flow._maybe_accept")
     @patch("core.roxy_registration._center_browser_window")
     @patch("core.roxy_registration._check_manual_stop")
-    @patch("core.roxy_registration.save_account_data")
+    @patch("core.account_persistence.save_account_data")
     @patch("core.roxy_registration.resolve_email_source", return_value="paymesh")
-    @patch("core.registration_flow.checkpoint_account_data", return_value=7)
+    @patch("core.account_persistence.checkpoint_account_data", return_value=7)
     @patch("core.registration_flow._fetch_chatgpt_session", return_value={"accessToken": "tok", "user": {}, "account": {}})
     @patch("core.registration_flow._complete_profile_page", return_value=True)
     @patch("core.roxy_registration._complete_email_otp", return_value="accepted")
@@ -442,7 +524,8 @@ class ForcePasswordFlowTests(unittest.TestCase):
     def test_twofa_setup_failure_keeps_account_for_queue_retry(
         self, _clear, _type, _click, _wait_otp, _wait_after, _profile, _fetch, _checkpoint,
         _resolve, _save, _check_stop, _center, _maybe, _human, _client_cls, _build, _submit,
-        fill_pwd, _setup_2fa, twofa_retry, update_2fa, pay153_enqueue,
+        fill_pwd, _setup_2fa, twofa_retry, get_account, claim_twofa, release_twofa,
+        pay153_enqueue,
     ):
         """注册成功但 re-auth 连续失败（wrong OTP → rate_limit）时，
         任务内不再重启浏览器补做（S4 已删除）：账号保留 twofa=failed，
@@ -468,10 +551,12 @@ class ForcePasswordFlowTests(unittest.TestCase):
         self.assertIsNone(result["totp_secret"])
         # 任务内不重启浏览器；换 IP 补做交给队列层的自动 2FA 重试。
         twofa_retry.assert_not_called()
-        update_2fa.assert_called_once()
-        self.assertEqual(update_2fa.call_args.kwargs.get("status"), "failed")
-        # 2FA 失败的账号仍进入 pay153 自动任务排队。
-        pay153_enqueue.assert_called_once()
+        claim_twofa.assert_called_once()
+        release_twofa.assert_called_once()
+        self.assertEqual(get_account.call_count, 2)
+        # The setup owner remains the durable recovery boundary; the outer
+        # registration service owns any bounded retry scheduling.
+        pay153_enqueue.assert_not_called()
 
     @patch("core.registration_flow._click_continue_with_password_link", return_value=True)
     @patch("core.roxy_registration._twofa_cfg.ENABLE_2FA", False)
@@ -483,9 +568,9 @@ class ForcePasswordFlowTests(unittest.TestCase):
     @patch("core.registration_flow._maybe_accept")
     @patch("core.roxy_registration._center_browser_window")
     @patch("core.roxy_registration._check_manual_stop")
-    @patch("core.roxy_registration.save_account_data")
+    @patch("core.account_persistence.save_account_data")
     @patch("core.roxy_registration.resolve_email_source", return_value="paymesh")
-    @patch("core.registration_flow.checkpoint_account_data", return_value=7)
+    @patch("core.account_persistence.checkpoint_account_data", return_value=7)
     @patch("core.registration_flow._fetch_chatgpt_session", return_value={"accessToken": "tok", "user": {}, "account": {}})
     @patch("core.registration_flow._complete_profile_page", return_value=True)
     @patch("core.roxy_registration._complete_email_otp", return_value="accepted")
@@ -525,9 +610,9 @@ class ForcePasswordFlowTests(unittest.TestCase):
     @patch("core.registration_flow._maybe_accept")
     @patch("core.roxy_registration._center_browser_window")
     @patch("core.roxy_registration._check_manual_stop")
-    @patch("core.email_provider.wait_for_otp", side_effect=RuntimeError("otp timeout"))
-    def test_password_submission_failure_does_not_reuse_email(
-        self, _wait_otp, _check_stop, _center, _maybe, _human, _client_cls, _build, _submit, _fill_pwd,
+    @patch("core.roxy_registration._complete_email_otp", side_effect=RuntimeError("otp timeout"))
+    def test_otp_failure_after_password_submission_does_not_reuse_email(
+        self, _complete_otp, _check_stop, _center, _maybe, _human, _client_cls, _build, _submit, _fill_pwd,
     ):
         driver = Mock()
         _build.return_value = driver
@@ -634,55 +719,48 @@ class ForcePasswordFlowTests(unittest.TestCase):
         )
         release_email.assert_called_once()
         self.assertEqual(release_email.call_args.kwargs["status"], "failed")
-    @patch("core.roxy_registration._twofa_cfg.ENABLE_2FA", True)
-    @patch("core.registration_flow._fill_password_page_if_present", return_value="Secret123!")
-    @patch("core.registration_flow._submit_email_and_wait_next", return_value="otp")
-    @patch("core.roxy_registration._build_driver")
-    @patch("core.roxy_registration.RoxyBrowserClient")
-    @patch("core.roxy_registration.human_delay")
-    @patch("core.registration_flow._maybe_accept")
-    @patch("core.roxy_registration._center_browser_window")
-    @patch("core.roxy_registration._check_manual_stop")
-    @patch("core.roxy_registration.db.update_account_2fa")
-    @patch("core.registration_flow.checkpoint_account_data", return_value=41)
-    @patch("core.roxy_registration.resolve_email_source", return_value="paymesh")
-    @patch("core.account_export.setup_2fa_for_registration", side_effect=RuntimeError("script timeout"))
-    @patch("core.registration_flow._fetch_chatgpt_session", return_value={"accessToken": "tok", "user": {}, "account": {}})
-    @patch("core.registration_flow._complete_profile_page", return_value=True)
-    @patch("core.roxy_registration._complete_email_otp", return_value="accepted")
-    @patch("core.email_provider.wait_for_otp", return_value="123456")
-    @patch("core.browser_page_actions._click_continue")
-    @patch("core.browser_page_actions._type_otp")
-    @patch("core.browser_page_actions._clear_otp_inputs")
-    def test_twofa_failure_returns_persisted_partial_account(
-        self, _clear, _type, _click, _wait_otp, _wait_after, _profile, _fetch,
-        _setup_twofa, _resolve, checkpoint, update_twofa, _check_stop, _center,
-        _maybe, _human, _client_cls, _build, _submit, _fill_pwd,
-    ):
+    def test_twofa_failure_returns_persisted_partial_account(self):
         driver = Mock()
-        _build.return_value = driver
-        opened = Mock()
-        opened.profile_id = "test"
-        opened.debugger_address = "127.0.0.1:9999"
-        opened.raw = {}
+        opened = Mock(profile_id="test", debugger_address="127.0.0.1:9999", raw={})
         client = Mock()
         client.open_profile.return_value = opened
-        _client_cls.return_value = client
-
-        result = roxy_registration.run_roxy_registration(
-            email="user@example.com", name="Test", birthday="1990-01-01",
-        )
+        with ExitStack() as stack:
+            stack.enter_context(patch("core.roxy_registration._twofa_cfg.ENABLE_2FA", True))
+            stack.enter_context(patch("core.registration_flow._fill_password_page_if_present", return_value="Secret123!"))
+            stack.enter_context(patch("core.registration_flow._submit_email_and_wait_next", return_value="otp"))
+            stack.enter_context(patch("core.roxy_registration._build_driver", return_value=driver))
+            stack.enter_context(patch("core.roxy_registration.RoxyBrowserClient", return_value=client))
+            stack.enter_context(patch("core.roxy_registration.human_delay"))
+            stack.enter_context(patch("core.registration_flow._maybe_accept"))
+            stack.enter_context(patch("core.roxy_registration._center_browser_window"))
+            stack.enter_context(patch("core.roxy_registration._check_manual_stop"))
+            checkpoint = stack.enter_context(patch("core.account_persistence.checkpoint_account_data", return_value=41))
+            stack.enter_context(patch("core.roxy_registration.resolve_email_source", return_value="paymesh"))
+            stack.enter_context(patch("core.registration_flow._fetch_chatgpt_session", return_value={"accessToken": "tok", "user": {}, "account": {}}))
+            stack.enter_context(patch("core.registration_flow._complete_profile_page", return_value=True))
+            stack.enter_context(patch("core.roxy_registration._complete_email_otp", return_value="accepted"))
+            stack.enter_context(patch("core.email_provider.wait_for_otp", return_value="123456"))
+            stack.enter_context(patch("core.browser_page_actions._click_continue"))
+            stack.enter_context(patch("core.browser_page_actions._type_otp"))
+            stack.enter_context(patch("core.browser_page_actions._clear_otp_inputs"))
+            lifecycle = _patch_owned_twofa_setup(
+                stack, "core.roxy_registration", email="user@example.com", account_id=41,
+                password="Secret123!", setup_side_effect=RuntimeError("script timeout"),
+            )
+            result = roxy_registration.run_roxy_registration(
+                email="user@example.com", name="Test", birthday="1990-01-01",
+            )
 
         self.assertFalse(result["success"])
         self.assertEqual(result["account_id"], 41)
         self.assertEqual(result["twofa_status"], "failed")
         self.assertIn("script timeout", result["twofa_error"])
-        # about-you 后先落早检查点（无 token），session 到手后再补 token 检查点。
         self.assertEqual(checkpoint.call_count, 2)
         self.assertEqual(checkpoint.call_args_list[0].kwargs["access_token"], "")
         self.assertEqual(checkpoint.call_args_list[1].kwargs["access_token"], "tok")
-        _setup_twofa.assert_called_once_with(driver, "user@example.com")
-        update_twofa.assert_called_with(41, status="failed", error=result["twofa_error"])
+        lifecycle["setup"].assert_called_once()
+        lifecycle["release"].assert_called_once()
+        lifecycle["finish"].assert_not_called()
 
 
 if __name__ == "__main__":

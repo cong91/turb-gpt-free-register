@@ -82,7 +82,7 @@ def _is_empty_inventory_response(document: dict[str, Any]) -> bool:
 
 def _error_from(document: dict[str, Any]) -> RotatingProxyApiError:
     status = _status(document)
-    message = _provider_message(document) or "未知错误"
+    message = _provider_message(document) or "lỗi không xác định"
     return RotatingProxyApiError(f"proxy.vn API status={status}: {message[:240]}")
 
 

@@ -272,6 +272,10 @@ class BrowserSeleniumDriver:
         pages = self._pages()
         return [str(i) for i in range(len(pages))]
 
+    @property
+    def current_window_handle(self) -> str:
+        return str(self._pages().index(self.page))
+
     def _pages(self) -> list[Any]:
         try:
             if self.context is not None:
@@ -296,8 +300,12 @@ class BrowserSeleniumDriver:
         except Exception:  # noqa: BLE001, S110
             pass
 
-    def set_page_load_timeout(self, seconds: int) -> None:
-        self._page_load_timeout_ms = int(seconds) * 1000
+    @property
+    def page_load_timeout(self) -> float:
+        return self._page_load_timeout_ms / 1000
+
+    def set_page_load_timeout(self, seconds: float) -> None:
+        self._page_load_timeout_ms = int(seconds * 1000)
         try:
             self.page.set_default_navigation_timeout(self._page_load_timeout_ms)
             self.page.set_default_timeout(self._page_load_timeout_ms)
@@ -337,13 +345,13 @@ class BrowserSeleniumDriver:
             try:
                 self.page.goto(url, wait_until="domcontentloaded", timeout=self._page_load_timeout_ms)
                 if attempt > 1:
-                    logger.info("[Cloak] 页面导航重试成功：attempt=%s/%s", attempt, max_attempts)
+                    logger.info("[Cloak] Đã điều hướng thành công khi thử lại：attempt=%s/%s", attempt, max_attempts)
                 return
             except Exception as exc:
                 timeout_error = _is_navigation_timeout_error(exc)
                 if timeout_error and _has_usable_navigation_document(self.page, url):
                     logger.warning(
-                        "[Cloak] 页面导航超时但认证域 DOM 已可用，交给上层继续等待：url=%s attempt=%s/%s",
+                        "[Cloak] Điều hướng quá thời gian chờ nhưng DOM của miền xác thực đã sẵn sàng， để tầng gọi tiếp tục chờ：url=%s attempt=%s/%s",
                         url,
                         attempt,
                         max_attempts,
@@ -354,7 +362,7 @@ class BrowserSeleniumDriver:
                     raise
                 delay = base_delay * attempt
                 logger.warning(
-                    "[Cloak] 页面导航遇到临时错误，将重试：attempt=%s/%s delay=%.1fs error=%s",
+                    "[Cloak] Điều hướng gặp lỗi tạm thời， sẽ thử lại：attempt=%s/%s delay=%.1fs error=%s",
                     attempt,
                     max_attempts,
                     delay,
@@ -429,6 +437,7 @@ class BrowserSeleniumDriver:
         response = request.get(
             "https://chatgpt.com/api/auth/session",
             timeout=request_timeout_ms,
+            max_redirects=0,
         )
         if int(getattr(response, "status", 0) or 0) != 200:
             return None
@@ -489,7 +498,7 @@ class BrowserSeleniumDriver:
             client = self.context.new_cdp_session(self.page) if self.context is not None else self.page.context.new_cdp_session(self.page)
             return client.send(cmd, params)
         except Exception as exc:  # noqa: BLE001
-            logger.debug("[Cloak] CDP 命令失败 %s: %s", cmd, exc)
+            logger.debug("[Cloak] CDP gửi lệnh thất bại %s: %s", cmd, exc)
             return None
 
     def _serialize_args(self, args: tuple[Any, ...]) -> tuple[BrowserElement | None, list[Any]]:
@@ -543,7 +552,7 @@ class BrowserSeleniumDriver:
             return value
         except Exception as exc:
             if _is_navigation_context_error(exc):
-                logger.info("[Cloak] JS 执行期间页面发生跳转，忽略本次临时结果")
+                logger.info("[Cloak] JS đang chạy thì trang chuyển hướng， bỏ qua kết quả tạm thời này")
                 return {"ok": True, "reason": "navigation_after_script"}
             raise
         finally:
@@ -584,7 +593,7 @@ class BrowserSeleniumDriver:
                     result = self.page.evaluate(wrapper, payload)
             except Exception as exc:
                 if _is_navigation_context_error(exc):
-                    logger.info("[Cloak] 异步 JS 执行期间页面发生跳转，忽略本次临时结果")
+                    logger.info("[Cloak] Mã JS chạy bất đồng bộ thì trang chuyển hướng， bỏ qua kết quả tạm thời này")
                     return {"ok": True, "reason": "navigation_after_script"}
                 raise
             if isinstance(result, dict) and result.get("__cloak_timeout"):
@@ -608,10 +617,10 @@ class BrowserSeleniumDriver:
                 handle = self.page.evaluate_handle(wrapper, {"script": script, "args": serial_args})
         except Exception as exc:
             if _is_navigation_context_error(exc):
-                logger.info("[Cloak] JS 执行期间页面发生跳转，忽略本次临时结果")
+                logger.info("[Cloak] JS đang chạy thì trang chuyển hướng， bỏ qua kết quả tạm thời này")
                 return {"ok": True, "reason": "navigation_after_script"}
             if _is_illegal_invocation_error(exc):
-                logger.warning("[Cloak] evaluate_handle 出现 Illegal invocation，改用 evaluate 兼容执行")
+                logger.warning("[Cloak] evaluate_handle gặp lỗi Illegal invocation， chuyển sang evaluate để tương thích")
                 if first_el is not None:
                     return first_el._eval(element_wrapper, {"script": script, "args": serial_args})
                 return self.page.evaluate(wrapper, {"script": script, "args": serial_args})
@@ -661,12 +670,12 @@ def _detect_cloak_exit_geo(proxy_url: str | None = None) -> dict:
             }
             if geo.get("country") or geo.get("timezone"):
                 logger.info(
-                    "[Cloak] 出口IP地理信息：ip=%s country=%s city=%s timezone=%s",
+                    "[Cloak] Vị trí địa lý của IP đầu ra：ip=%s country=%s city=%s timezone=%s",
                     geo.get("ip") or "?", geo.get("country") or "?", geo.get("city") or "?", geo.get("timezone") or "?",
                 )
                 return geo
         except Exception as exc:  # noqa: BLE001
-            logger.debug("[Cloak] 出口 IP 地理检测失败 endpoint=%s: %s: %s", url, type(exc).__name__, exc)
+            logger.debug("[Cloak] Không xác định được vị trí địa lý của IP đầu ra endpoint=%s: %s: %s", url, type(exc).__name__, exc)
     return {}
 
 
@@ -703,7 +712,7 @@ def _build_cloak_locale_options(proxy_url: str | None = None) -> dict:
         out.setdefault("accept_language", str(profile.get("accept_language") or ""))
         out["geo"] = geo
     except Exception as exc:  # noqa: BLE001
-        logger.debug("[Cloak] 构建自动语言/时区失败：%s: %s", type(exc).__name__, exc)
+        logger.debug("[Cloak] Không thể tự thiết lập ngôn ngữ/múi giờ：%s: %s", type(exc).__name__, exc)
     return {k: v for k, v in out.items() if v}
 
 
@@ -762,10 +771,10 @@ def build_cloak_driver(proxy: str | None = None) -> tuple[BrowserSeleniumDriver,
 
     user_data_dir = str(getattr(_cfg, "CLOAK_USER_DATA_DIR", "") or "").strip()
     logger.info(
-        "[Cloak] 启动 CloakBrowser：headless=%s humanize=%s geoip=%s proxy=%s locale=%s timezone=%s accept_language=%s persistent=%s",
+        "[Cloak] Khởi động CloakBrowser：headless=%s humanize=%s geoip=%s proxy=%s locale=%s timezone=%s accept_language=%s persistent=%s",
         opts.get("headless"), opts.get("humanize"), opts.get("geoip"),
-        proxy_url or "无", opts.get("locale") or "自动/默认", opts.get("timezone") or "自动/默认",
-        locale_opts.get("accept_language") or "自动/默认", bool(user_data_dir),
+        proxy_url or "không có", opts.get("locale") or "tự động/mặc định", opts.get("timezone") or "tự động/mặc định",
+        locale_opts.get("accept_language") or "tự động/mặc định", bool(user_data_dir),
     )
     context_kwargs = {}
     if locale_opts.get("locale"):
@@ -788,7 +797,7 @@ def build_cloak_driver(proxy: str | None = None) -> tuple[BrowserSeleniumDriver,
     driver = BrowserSeleniumDriver(browser=browser, context=context, page=page)
     # Roxy/Cloak 共用部分页面操作函数；给共享函数一个显式日志前缀，
     # 避免 Cloak 注册流程里出现 `[Roxy注册]`。
-    driver._registration_log_prefix = "[Cloak注册]"
+    driver._registration_log_prefix = "[Cloak đăng ký]"
     driver._registration_timeout = int(getattr(_cfg, "CLOAK_SELENIUM_TIMEOUT", 90) or 90)
     driver.set_page_load_timeout(int(getattr(_cfg, "CLOAK_SELENIUM_TIMEOUT", 90) or 90))
     return driver, CloakOpenResult(raw={"driver": "cloakbrowser", "proxy": proxy_url, "locale": locale_opts, "options": {k: v for k, v in opts.items() if k != "license_key"}})

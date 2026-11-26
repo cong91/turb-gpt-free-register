@@ -67,15 +67,24 @@ def register_email_change_routes(app) -> None:
             live_progress = _twofa_progress.get(str(batch.get("batch_id") or ""))
             if live_progress and live_progress.get("status") == "running":
                 return jsonify({"ok": False, "error": "2FA 仍在处理，请等待该记录完成后再导出"}), 409
-        exportable_count = int(batch.get("exportable_count") or 0)
-        if exportable_count <= 0:
+        frozen_count = int(batch.get("exportable_count") or 0)
+        if frozen_count <= 0:
             return jsonify({"ok": False, "error": "没有可导出的已更新账号"}), 400
+        if frozen_count > _MAX_ITEMS:
+            return jsonify({"ok": False, "error": f"maximum {_MAX_ITEMS} accounts per export"}), 400
+        revision = batch.get("export_revision")
+        if not isinstance(revision, str) or not revision:
+            return jsonify({"ok": False, "error": "此变更记录无法安全导出，请重新执行变更后再试"}), 400
+        snapshot = db.get_personal_info_change_export_snapshot(
+            batch["batch_id"], expected_revision=revision,
+        )
+        if snapshot is None:
+            return jsonify({"ok": False, "error": "变更记录中的账号数据已变化或不完整，请刷新后重试"}), 409
+        exportable_count, content = snapshot
+        if exportable_count != frozen_count:
+            return jsonify({"ok": False, "error": "变更记录中的账号数据已变化或不完整，请刷新后重试"}), 409
         if exportable_count > _MAX_ITEMS:
             return jsonify({"ok": False, "error": f"maximum {_MAX_ITEMS} accounts per export"}), 400
-        rows = db.get_personal_info_change_export_rows(batch["batch_id"])
-        if len(rows) != exportable_count:
-            return jsonify({"ok": False, "error": "变更记录中的账号数据不完整，请刷新后重试"}), 409
-        content = "".join(f"{db.account_line(row, 'modern')}\n" for row in rows)
         return Response(
             content,
             mimetype="text/plain",

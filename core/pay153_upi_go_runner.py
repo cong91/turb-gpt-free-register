@@ -116,7 +116,7 @@ def run_upi(
         "-timeout",
         str(max(15, min(120, int(timeout_seconds)))),
     ]
-    log("[upi-go] 启动 IN → VN → IN Elements/B 提取流程")
+    log("[upi-go] Bắt đầu quy trình trích xuất Elements/B IN → VN → IN")
     # The final slot JSON can exceed an OS pipe buffer when retry diagnostics
     # are included. Temporary files keep the child from blocking on stdout.
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stdout_file, tempfile.TemporaryFile(
@@ -178,7 +178,7 @@ def run_upi(
         )
 
     log(
-        "[upi-go] 提取完成：amount={} currency={} approve={} material={}".format(
+        "[upi-go] Trích xuất hoàn tất: amount={} currency={} approve={} material={}".format(
             amount,
             currency,
             result.get("approveResult") or "-",

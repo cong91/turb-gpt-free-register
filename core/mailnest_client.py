@@ -90,7 +90,7 @@ def pick_account() -> MailNestAccount:
         raise MailNestClientError("MailNest 购买邮箱响应缺少有效 email")
     account = MailNestAccount(email=email, project_code=project_code)
     _CONTEXT_CACHE[_cache_key(email)] = account
-    logger.info("[MailNest] 已获取临时邮箱: %s project_code=%s", email, project_code)
+    logger.info("[MailNest] Đã lấy hộp thư tạm thời: %s project_code=%s", email, project_code)
     return account
 
 
@@ -105,7 +105,7 @@ def get_account_context(email: str) -> MailNestAccount | None:
 
 def release_account(email: str, status: str = "available", note: str | None = None) -> None:
     _CONTEXT_CACHE.pop(_cache_key(email), None)
-    logger.info("[MailNest] 已释放临时邮箱: %s（status=%s, note=%s）", email, status, note or "")
+    logger.info("[MailNest] Đã giải phóng hộp thư tạm thời: %s（status=%s, note=%s）", email, status, note or "")
 
 
 def _get_mails(email: str):
@@ -159,7 +159,7 @@ def fetch_latest_otp(
     settle_until: float | None = None
     last_error = "收件箱为空或尚未出现新的 OpenAI 验证码"
 
-    logger.info("[MailNest] 开始轮询邮箱 %s，最长 %ss", target, wait_seconds)
+    logger.info("[MailNest] Bắt đầu kiểm tra định kỳ hộp thư %s， tối đa %ss", target, wait_seconds)
     while time.monotonic() <= deadline:
         try:
             mails = _get_mails(target)
@@ -186,7 +186,7 @@ def fetch_latest_otp(
                     best_otp = otp
                     best_timestamp = candidate_time
                     settle_until = time.monotonic() + settle
-                    logger.info("[MailNest] 锁定 OTP 候选，等待 %ss 确认", settle)
+                    logger.info("[MailNest] Đã chọn OTP ứng viên， chờ %ss để xác nhận", settle)
 
             now = time.monotonic()
             if best_otp and settle_until is not None and now >= settle_until:

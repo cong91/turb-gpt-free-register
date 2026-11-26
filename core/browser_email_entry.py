@@ -107,7 +107,7 @@ def _assert_not_external_idp(driver, label: str = '') -> None:
 def _click_email_entry_option(driver) -> bool:
     """点击“邮箱方式”入口；只看 DOM 技术属性，不看按钮可见文案，并显式排除 Google 等第三方。"""
     if _is_oauth_consent_like(driver):
-        logger.info("%s 当前疑似 OAuth 授权页，跳过邮箱入口兜底点击", _log_prefix(driver))
+        logger.info("%s Có vẻ đây là trang OAuth dùng để cấp quyền， bỏ qua thao tác bấm dự phòng để mở ô nhập email", _log_prefix(driver))
         return False
     target = driver.execute_script(r"""
     const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
@@ -168,7 +168,7 @@ def _wait_for_email_input(driver, timeout: int | None = None, *, before_action=N
             challenge_state = _browser_challenge_state(driver)
         except Exception as exc:  # noqa: BLE001 - a state probe must not hide the original lookup failure.
             logger.debug(
-                "%s 浏览器 challenge 状态读取失败，继续等待邮箱输入框：%s",
+                "%s Không đọc được trạng thái challenge của trình duyệt， tiếp tục chờ ô nhập email：%s",
                 _log_prefix(driver),
                 str(exc)[:160],
             )
@@ -176,7 +176,7 @@ def _wait_for_email_input(driver, timeout: int | None = None, *, before_action=N
         if isinstance(challenge_state, dict) and challenge_state.get("is_challenge"):
             remaining = max(0.0, end - time.time())
             logger.warning(
-                "%s 查找邮箱输入框期间检测到浏览器 challenge，等待 challenge 完成：url=%s title=%s reason=%s",
+                "%s Khi tìm ô nhập email đã phát hiện trình duyệt gặp challenge， đang chờ challenge hoàn tất：url=%s title=%s reason=%s",
                 _log_prefix(driver),
                 str(challenge_state.get("url") or last_state.get("url") or "")[:180],
                 str(challenge_state.get("title") or last_state.get("title") or "")[:120],
@@ -216,7 +216,7 @@ def _type_email_address(driver, email: str, timeout: int | None = None, *, befor
         _human_type_text(driver, element, email, clear=True)
     except Exception as exc:  # noqa: BLE001 - auth forms may remount while typing.
         logger.warning(
-            "%s 邮箱输入控件在输入期间被页面替换，重新定位后重试：error=%s",
+            "%s Trang đã thay ô nhập email khi đang nhập， tìm lại ô rồi thử lại：error=%s",
             _log_prefix(driver),
             str(exc)[:180],
         )
@@ -228,7 +228,7 @@ def _type_email_address(driver, email: str, timeout: int | None = None, *, befor
 
 def _submit_nearest_form_for_active_input(driver) -> bool:
     if _is_oauth_consent_like(driver):
-        logger.info("%s 当前疑似 OAuth 授权页，禁止执行邮箱提交", _log_prefix(driver))
+        logger.info("%s Có vẻ đây là trang OAuth dùng để cấp quyền， không cho gửi địa chỉ email", _log_prefix(driver))
         return False
     result = driver.execute_script(r"""
     const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
@@ -300,13 +300,13 @@ def _submit_nearest_form_for_active_input(driver) -> bool:
         if target:
             _human_click(driver, target, label="email_submit")
         else:
-            logger.warning("%s 邮箱提交未返回目标元素，回退 requestSubmit", _log_prefix(driver))
+            logger.warning("%s Thao tác gửi biểu mẫu email không trả về phần tử đích， chuyển sang requestSubmit", _log_prefix(driver))
             driver.execute_script("document.querySelector('form')?.requestSubmit?.();")
-        logger.info("%s 邮箱表单安全提交：%s", _log_prefix(driver), result)
+        logger.info("%s Đã gửi biểu mẫu email an toàn：%s", _log_prefix(driver), result)
         time.sleep(0.8)
         _assert_not_external_idp(driver, "提交邮箱后")
         return True
-    logger.warning("%s 未执行邮箱提交：%s", _log_prefix(driver), result)
+    logger.warning("%s Chưa gửi biểu mẫu email：%s", _log_prefix(driver), result)
     return False
 
 
@@ -456,16 +456,16 @@ def _submit_email_step(driver, email: str | None = None) -> None:
     # Keep the provider-neutral UI submit path as the single implementation.
     email_value = str(email or _current_email_input_value(driver) or "").strip()
     stable = _stabilize_email_input_before_submit(driver, email_value)
-    logger.info("%s 邮箱提交前状态稳定：%s", _log_prefix(driver), stable)
+    logger.info("%s Trạng thái ổn định trước khi gửi biểu mẫu email：%s", _log_prefix(driver), stable)
     time.sleep(random.uniform(0.8, 1.8) if _browser_actions_enabled() else 0.4)
 
     stable_submit = _submit_email_form_stable(driver, email_value)
     if stable_submit.get("ok"):
-        logger.info("%s 邮箱稳定表单提交：%s", _log_prefix(driver), stable_submit)
+        logger.info("%s Đã gửi biểu mẫu email sau khi ổn định：%s", _log_prefix(driver), stable_submit)
         time.sleep(1.0)
         _assert_not_external_idp(driver, "稳定表单提交邮箱后")
         return
-    logger.warning("%s 邮箱稳定表单提交失败，回退 UI 点击提交：%s", _log_prefix(driver), stable_submit)
+    logger.warning("%s Không gửi được biểu mẫu email đã ổn định， chuyển sang UI để bấm nút gửi：%s", _log_prefix(driver), stable_submit)
     if _submit_nearest_form_for_active_input(driver):
         return
     raise RuntimeError(f"无法提交邮箱步骤（拒绝按页面文字或首个 submit 兜底，避免误点第三方登录），state={_email_entry_state(driver)}")

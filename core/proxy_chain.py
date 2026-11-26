@@ -310,7 +310,7 @@ class ProxyChainRelay:
             detail = str(exc or "").strip()
             self._last_error = f"{type(exc).__name__}: {detail[:240]}" if detail else type(exc).__name__
             logger.warning(
-                "代理链连接失败 target=%s upstream=%s error=%s",
+                "Không thể kết nối qua chuỗi proxy target=%s upstream=%s error=%s",
                 mask_proxy_url(self.target.raw),
                 mask_proxy_url(self.upstream.raw),
                 self._last_error,

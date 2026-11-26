@@ -4,17 +4,16 @@ from __future__ import annotations
 import logging
 import random
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
 from config import roxybrowser as _cfg
 from config import twofa as _twofa_cfg
-from core import db, registration_flow
-from core.account_export import (
-    BrowserPageTransport,
-    post_register_dwell,
-    save_account_data,
-)
+from core import account_persistence, db
+from core.registration_dwell import post_register_dwell
+from core.browser_transport import BrowserPageTransport
+from core.browser_chatgpt_session import _fetch_chatgpt_session
 from core.browser_page_actions import (
     _log_prefix,
     _safe_get,
@@ -26,7 +25,6 @@ from core.browser_selenium_adapter import (
     center_browser_window as _center_browser_window,
 )
 from core.browser_traffic import SeleniumTrafficTracker
-from core.roxy_asset_cache import RoxyLocalAssetCache
 from core.email_provider import (
     acquire_email_after_input,
     resolve_email_source,
@@ -38,6 +36,7 @@ from core.registration_flow import (
     release_registration_email_on_failure,
     run_registration_page_flow,
 )
+from core.roxy_asset_cache import RoxyLocalAssetCache
 from core.roxybrowser_client import RoxyBrowserClient
 
 logger = logging.getLogger(__name__)
@@ -67,7 +66,7 @@ def _recover_chatgpt_session(
     for repoll in range(1, _SESSION_RECOVERY_REPOLL_ROUNDS + 1):
         wait_seconds = random.uniform(8.0, 14.0)
         logger.warning(
-            "%s session 恢复 %s/%s：等待 %.0fs 后重读 accessToken（上轮错误：%s）",
+            "%s session đang được khôi phục ở lượt %s/%s：chờ %.0fs rồi đọc lại accessToken（lỗi ở lượt trước：%s）",
             _log_prefix(driver),
             repoll,
             _SESSION_RECOVERY_REPOLL_ROUNDS,
@@ -77,49 +76,49 @@ def _recover_chatgpt_session(
         time.sleep(wait_seconds)
         _check_manual_stop()
         try:
-            return registration_flow._fetch_chatgpt_session(driver, timeout=35, auto_jump_wait=8)
+            return _fetch_chatgpt_session(driver, timeout=35, auto_jump_wait=8)
         except Exception as exc:  # noqa: BLE001
             last_error = exc
 
-    logger.warning("%s session 恢复：刷新 ChatGPT 页面后重读 accessToken", _log_prefix(driver))
+    logger.warning("%s session đang được khôi phục：tải lại trang ChatGPT rồi đọc lại accessToken", _log_prefix(driver))
     try:
         driver.refresh()
         time.sleep(3)
     except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "%s session 恢复：刷新失败，改为重新打开 ChatGPT：%s: %s",
+            "%s session đang được khôi phục：tải lại trang không thành công，chuyển sang mở lại ChatGPT：%s: %s",
             _log_prefix(driver),
             type(exc).__name__,
             exc,
         )
         _safe_get(driver, "https://chatgpt.com/", timeout=35, attempts=1, accept_hosts=("chatgpt.com",))
     try:
-        return registration_flow._fetch_chatgpt_session(driver, timeout=35, auto_jump_wait=8)
+        return _fetch_chatgpt_session(driver, timeout=35, auto_jump_wait=8)
     except Exception as exc:  # noqa: BLE001
         last_error = exc
 
     logger.warning(
-        "%s session 恢复：auth.openai.com 已有本轮 cookie，用 re-auth API（2FA 同款）重新登录（email=%s）",
+        "%s session đang được khôi phục：auth.openai.com đã có cookie，của lượt này nên dùng re-auth API（2FA cùng cách với）để đăng nhập lại（email=%s）",
         _log_prefix(driver),
         email,
     )
-    from core.account_export import reauth_login_after_session_timeout
+    from core.chatgpt_session_auth import reauth_login_after_session_timeout
 
     try:
         reauth_login_after_session_timeout(driver, email)
     except Exception as reauth_exc:
         logger.error(
-            "%s session 恢复：re-auth 重新登录失败：%s",
+            "%s session đang được khôi phục：re-auth đăng nhập lại không thành công：%s",
             _log_prefix(driver),
             str(reauth_exc)[:200],
         )
         raise first_error from reauth_exc
     _check_manual_stop()
     try:
-        return registration_flow._fetch_chatgpt_session(driver, timeout=60, auto_jump_wait=8)
+        return _fetch_chatgpt_session(driver, timeout=60, auto_jump_wait=8)
     except Exception as final_exc:
         logger.error(
-            "%s session 恢复：重新登录后仍未读到 accessToken：%s",
+            "%s session đang được khôi phục：vẫn chưa đọc được sau khi đăng nhập lại accessToken：%s",
             _log_prefix(driver),
             str(final_exc)[:200],
         )
@@ -161,7 +160,7 @@ def run_roxy_registration(
             try:
                 traffic_tracker.checkpoint()
             except Exception as exc:  # noqa: BLE001
-                logger.debug("[Roxy注册] 刷新浏览器流量统计失败：%s", exc)
+                logger.debug("[Roxy đăng ký] Không cập nhật được thống kê lưu lượng trình duyệt：%s", exc)
 
     tunnel = getattr(proxy, "tunnel", None)
     if tunnel is not None:
@@ -184,7 +183,7 @@ def run_roxy_registration(
             asset_cache = RoxyLocalAssetCache(opened.debugger_address, label="Roxy").start()
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "[Roxy注册] 初始化本地静态资源缓存失败，继续联网加载：%s: %s",
+                "[Roxy đăng ký] Không khởi tạo được bộ nhớ đệm tài nguyên tĩnh cục bộ，tiếp tục tải qua mạng：%s: %s",
                 type(exc).__name__,
                 str(exc)[:180],
             )
@@ -200,7 +199,7 @@ def run_roxy_registration(
             traffic_tracker.attach_local_asset_cache(asset_cache)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "[Roxy注册] 初始化浏览器流量统计失败，继续注册：%s: %s",
+                "[Roxy đăng ký] Không khởi tạo được thống kê lưu lượng trình duyệt，tiếp tục đăng ký：%s: %s",
                 type(exc).__name__,
                 str(exc)[:180],
             )
@@ -224,7 +223,7 @@ def run_roxy_registration(
                 browser_ip = probe_browser_public_ip(driver)
             except NetworkIdentityError as exc:
                 logger.warning(
-                    "[Roxy网络] 无法记录浏览器出口 IP（不影响注册）：%s",
+                    "[Roxy mạng] Không ghi được thông tin đầu ra của trình duyệt về địa chỉ IP（không ảnh hưởng đến đăng ký）：%s",
                     str(exc)[:180],
                 )
         if browser_ip:
@@ -235,7 +234,7 @@ def run_roxy_registration(
             driver.set_script_timeout(12)
         except Exception:  # noqa: BLE001, S110
             pass
-        logger.info("[Roxy注册] 开始：%s，profile=%s", email, opened.profile_id)
+        logger.info("[Roxy đăng ký] Bắt đầu：%s，profile=%s", email, opened.profile_id)
 
         def _email_supplier_after_input() -> str:
             nonlocal email
@@ -266,10 +265,6 @@ def run_roxy_registration(
                 })
             return extras
 
-        def _fetch_session_for_flow(current_driver, *, timeout: int, auto_jump_wait: int) -> dict:
-            del auto_jump_wait
-            return registration_flow._fetch_chatgpt_session(current_driver, timeout=timeout)
-
         flow_result = run_registration_page_flow(
             driver,
             email,
@@ -293,7 +288,6 @@ def run_roxy_registration(
             session_recovery=lambda current_driver, _email, error: _recover_chatgpt_session(
                 current_driver, _email, error
             ),
-            session_fetch=_fetch_session_for_flow,
             otp_completion=lambda current_driver, current_email, **kwargs: _complete_email_otp(
                 current_driver,
                 current_email,
@@ -303,7 +297,7 @@ def run_roxy_registration(
             on_page_progress=_flow_progress,
             on_account_created=_mark_account_created,
             early_checkpoint=True,
-            log_prefix="[Roxy注册]",
+            log_prefix="[Roxy đăng ký]",
             release_failure=False,
             raise_failure=True,
             failure_extras={"network_identity": network_identity},
@@ -323,54 +317,99 @@ def run_roxy_registration(
         email_source = resolve_email_source(email)
         _traffic_checkpoint()
 
-        logger.info("[Roxy注册] token 检查点已保存：account_id=%s twofa=pending", account_id)
+        logger.info("[Roxy đăng ký] token đã được lưu tại điểm kiểm tra：account_id=%s twofa=pending", account_id)
         _check_manual_stop()
 
         totp_secret = None
         twofa_status = "disabled"
         twofa_error = None
+        setup_owner = None
+        setup_generation = None
         if _twofa_cfg.ENABLE_2FA:
-            from core.account_export import setup_2fa_for_registration
+            from core.twofa_setup import setup_2fa
+
+            enrollment_started = False
+
+            def mark_enrollment_started() -> None:
+                nonlocal enrollment_started
+                enrollment_started = True
+
             try:
+                snapshot = db.get_account(account_id)
+                password = str(openai_password or "")
+                if (not isinstance(snapshot, dict)
+                    or str(snapshot.get("email") or "").strip().casefold() != email.strip().casefold()
+                    or str(snapshot.get("registration_password") or "") != password):
+                    raise RuntimeError("账号状态或注册密码已变化，未开始 2FA")
+                setup_owner = uuid.uuid4().hex
+                claim = db.claim_twofa_change(
+                    email=email, owner_id=setup_owner, expected_account_id=account_id,
+                    expected_totp_secret="", expected_generation=snapshot.get("twofa_generation"),
+                    registration_password=password, purpose="setup",
+                )
+                if not claim:
+                    raise RuntimeError("账号状态已变化或正在处理，未开始 2FA")
+                setup_generation = claim.get("generation")
+                if (claim.get("account_id") != account_id or claim.get("created") is not False
+                    or not isinstance(setup_generation, str) or not setup_generation):
+                    raise RuntimeError("无法确认 2FA 占用状态，请人工核对")
+                claimed = db.get_account(account_id)
+                if (not isinstance(claimed, dict)
+                    or str(claimed.get("email") or "").strip().casefold() != email.strip().casefold()
+                    or str(claimed.get("registration_password") or "") != password
+                    or claimed.get("twofa_generation") != setup_generation
+                    or claimed.get("credential_generation") != snapshot.get("credential_generation")):
+                    raise RuntimeError("账号凭证或状态已变化，未开始 2FA")
                 human_delay("post_auth", minimum=2.0, maximum=4.0)
-                totp_secret = setup_2fa_for_registration(driver, email)
+                totp_secret = setup_2fa(
+                    BrowserPageTransport(driver), email, reauth=True, retry_enroll=False,
+                    _on_enrollment_start=mark_enrollment_started,
+                )
+                enrollment_started = True
+                if not isinstance(totp_secret, str) or not totp_secret.strip():
+                    raise RuntimeError("2FA 结果缺少密钥，请人工核对")
+                from core.account_save_metadata import prepare_account_save_metadata
+
+                metadata = prepare_account_save_metadata(email, email_source, {
+                    **_checkpoint_extras(session_info),
+                    "registration_password": password, "registration_driver": "roxy",
+                    "twofa_status": "active", "twofa_error": None,
+                    "registration_name": name, "registration_birthday": birthday,
+                })
+                if not db.finish_twofa_setup(
+                    account_id, owner_id=setup_owner, expected_email=email, expected_totp_secret="",
+                    expected_generation=setup_generation, totp_secret=totp_secret,
+                    access_token=access_token, extra=metadata["extra"], email_source=email_source,
+                    proxy_used=proxy or None, registration_ip=(network_identity or {}).get("browser_egress_ip"),
+                    account_locale=metadata["account_locale"] or None,
+                    account_country=metadata["account_country"] or None,
+                    account_locale_source=metadata["account_locale_source"] or None,
+                    source_cdk=metadata["source_cdk"],
+                ):
+                    raise RuntimeError("2FA 已激活但无法确认保存，请人工核对")
                 twofa_status = "active"
-                db.update_account_2fa(account_id, status="active", totp_secret=totp_secret)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - preserve the checkpoint and uncertain claim.
                 twofa_status = "failed"
                 twofa_error = f"{type(exc).__name__}: {str(exc)[:300]}"
-                logger.error(
-                    "[Roxy注册] 2FA 设置失败，账号已保存，交由队列自动补做 2FA：%s",
-                    twofa_error,
-                )
-            if twofa_status == "failed":
-                db.update_account_2fa(account_id, status="failed", error=twofa_error)
-                logger.error("[Roxy注册] 2FA 设置失败，账号已保留待重试：%s", twofa_error)
-                try:
-                    from core.registration_auto_pay153 import (
-                        enqueue_registration_auto_pay153,
-                    )
-
-                    enqueue_registration_auto_pay153(
-                        account_id=account_id,
-                        email=email,
-                        access_token=access_token,
-                        proxy=proxy,
-                    )
-                except Exception as queue_exc:  # noqa: BLE001 - preserve the checkpointed account.
-                    logger.warning(
-                        "[PAY.153][Roxy注册] 2FA 失败后的自动任务未入队: %s: %s",
-                        type(queue_exc).__name__,
-                        str(queue_exc)[:180],
-                    )
+                if setup_owner and setup_generation and not enrollment_started:
+                    try:
+                        released = db.release_twofa_change(
+                            account_id, owner_id=setup_owner, expected_email=email,
+                            expected_totp_secret="", expected_generation=setup_generation,
+                            failure_error=twofa_error,
+                        )
+                    except Exception as release_exc:  # noqa: BLE001 - an uncertain release remains blocked.
+                        logger.warning("[Roxy đăng ký] Giải phóng khóa 2FA không thành công: %s", type(release_exc).__name__)
+                        released = False
+                    if not released:
+                        twofa_error = "Không thể xác nhận đã giải phóng quyền giữ chỗ 2FA, hãy kiểm tra thủ công"
+                elif enrollment_started:
+                    twofa_error = "Chưa xác nhận kết quả kích hoạt hoặc lưu 2FA, hãy kiểm tra thủ công và không tự động thử lại"
+                logger.error("[Roxy đăng ký] 2FA thiết lập không thành công：%s", twofa_error)
                 return {
-                    "success": False,
-                    "email": email,
-                    "account_id": account_id,
-                    "access_token": access_token,
-                    "totp_secret": None,
-                    "twofa_status": twofa_status,
-                    "twofa_error": twofa_error,
+                    "success": False, "email": email, "account_id": account_id,
+                    "access_token": access_token, "totp_secret": None,
+                    "twofa_status": twofa_status, "twofa_error": twofa_error,
                     "error": f"2FA 设置失败，账号已保存：{twofa_error}",
                 }
 
@@ -405,7 +444,7 @@ def run_roxy_registration(
                     else "邮箱 OTP fallback（注册密码或 TOTP 不完整）"
                 )
                 logger.info(
-                    "[Roxy注册][Codex] 复用当前注册 Roxy 窗口执行 OAuth，不创建新环境，登录方式=%s",
+                    "[Roxy đăng ký][Codex] Dùng lại cửa sổ đăng ký Roxy hiện tại để chạy OAuth，không tạo môi trường mới，phương thức đăng nhập=%s",
                     login_mode,
                 )
                 _check_manual_stop()
@@ -438,7 +477,7 @@ def run_roxy_registration(
                 )
                 codex_result = auto_codex["codex"]
             else:
-                logger.info("[Roxy注册][Codex] 注册后自动 Plan/Codex 流程已关闭")
+                logger.info("[Roxy đăng ký][Codex] Luồng tự động Plan/Codex sau khi đăng ký đã tắt")
         except Exception as exc:  # noqa: BLE001
             codex_result = {"status": "failed", "ok": False, "message": f"{type(exc).__name__}: {str(exc)[:180]}"}
 
@@ -450,7 +489,7 @@ def run_roxy_registration(
                 asset_cache_snapshot = asset_cache.stop()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "[Roxy注册] 保存本地静态资源缓存统计失败，继续保存账号：%s: %s",
+                    "[Roxy đăng ký] Không lưu được thống kê bộ nhớ đệm tài nguyên tĩnh cục bộ，tiếp tục lưu tài khoản：%s: %s",
                     type(exc).__name__,
                     str(exc)[:180],
                 )
@@ -459,7 +498,7 @@ def run_roxy_registration(
                 network_traffic = traffic_tracker.stop()
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
-                    "[Roxy注册] 保存浏览器网络流量统计失败，继续保存账号：%s: %s",
+                    "[Roxy đăng ký] Không lưu được thống kê lưu lượng mạng của trình duyệt，tiếp tục lưu tài khoản：%s: %s",
                     type(exc).__name__,
                     str(exc)[:180],
                 )
@@ -467,29 +506,60 @@ def run_roxy_registration(
             if not isinstance(network_traffic, dict):
                 network_traffic = {}
             network_traffic["local_asset_cache"] = asset_cache_snapshot
-        account_id = save_account_data(
-            email=email,
-            access_token=access_token,
-            totp_secret=totp_secret,
-            email_source=email_source,
-            proxy_used=proxy or None,
-            registration_ip=(network_identity or {}).get("browser_egress_ip"),
-            batch_dir=batch_dir,
-            auto_plan_check=False,
-            extra={
-                "user": session_info.get("user"),
-                "account": session_info.get("account"),
-                "expires": session_info.get("expires"),
-                "roxybrowser": {"profile_id": opened.profile_id, "open_result": opened.raw},
-                "network_identity": network_identity,
-                "registration_password": openai_password,
-                "registration_driver": "roxy",
-                "twofa_status": twofa_status,
-                "twofa_error": twofa_error,
-                "codex": codex_result,
-                "network_traffic": network_traffic,
-            },
-        )
+        archive_extra = {
+            "user": session_info.get("user"),
+            "account": session_info.get("account"),
+            "expires": session_info.get("expires"),
+            "roxybrowser": {"profile_id": opened.profile_id, "open_result": opened.raw},
+            "network_identity": network_identity,
+            "registration_password": openai_password,
+            "registration_driver": "roxy",
+            "twofa_status": twofa_status,
+            "twofa_error": twofa_error,
+            "codex": codex_result,
+            "network_traffic": network_traffic,
+        }
+        if setup_generation:
+            try:
+                from core.account_archive import _append_batch_archive
+                from core.email_provider import mark_email_consumed
+
+                if not db.update_twofa_setup_metadata(
+                    account_id,
+                    owner_id=setup_owner,
+                    expected_email=email,
+                    expected_totp_secret=totp_secret,
+                    expected_generation=setup_generation,
+                    updates={"codex": codex_result, "network_traffic": network_traffic},
+                ):
+                    raise RuntimeError("无法确认 2FA 后置元数据保存")
+                mark_email_consumed(email)
+                _append_batch_archive(
+                    row_id=account_id, email=email, access_token=access_token,
+                    totp_secret=totp_secret, email_source=email_source, proxy_used=proxy or None,
+                    extra=archive_extra, batch_dir=batch_dir,
+                )
+                if not db.finalize_twofa_setup(
+                    account_id, owner_id=setup_owner, expected_email=email,
+                    expected_totp_secret=totp_secret, expected_generation=setup_generation,
+                ):
+                    raise RuntimeError("无法确认 2FA 最终保存")
+            except Exception as exc:  # noqa: BLE001 - retain the committed claim for reconciliation.
+                logger.error("[Roxy đăng ký] Lưu trữ cục bộ hoặc xác nhận cuối không thành công: %s", type(exc).__name__)
+                twofa_error = "2FA đã lưu nhưng lưu trữ cục bộ hoặc xác nhận cuối thất bại, hãy kiểm tra thủ công"
+                return {
+                    "success": False, "partial_success": True, "email": email, "account_id": account_id,
+                    "access_token": access_token, "totp_secret": totp_secret, "twofa_status": "active",
+                    "twofa_error": twofa_error, "codex": codex_result, "network_traffic": network_traffic,
+                    "network_identity": network_identity, "error": twofa_error,
+                }
+        else:
+            account_id = account_persistence.save_account_data(
+                email=email, access_token=access_token, totp_secret=totp_secret,
+                email_source=email_source, proxy_used=proxy or None,
+                registration_ip=(network_identity or {}).get("browser_egress_ip"),
+                batch_dir=batch_dir, auto_plan_check=False, extra=archive_extra,
+            )
         codex_ok = codex_result.get("ok") or codex_result.get("status") == "skipped"
         return {
             "success": bool(codex_ok),
@@ -519,8 +589,8 @@ def run_roxy_registration(
             if not isinstance(network_traffic, dict):
                 network_traffic = {}
             network_traffic["local_asset_cache"] = asset_cache_snapshot
-        logger.error("[Roxy注册] 失败：%s: %s", type(exc).__name__, exc)
-        logger.debug("[Roxy注册] 失败详情", exc_info=True)
+        logger.error("[Roxy đăng ký] Thất bại：%s: %s", type(exc).__name__, exc)
+        logger.debug("[Roxy đăng ký] Chi tiết lỗi", exc_info=True)
         release_registration_email_on_failure(
             exc,
             email,

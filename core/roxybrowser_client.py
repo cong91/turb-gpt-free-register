@@ -13,6 +13,7 @@ from urllib.parse import unquote, urljoin, urlparse
 import requests
 
 from config import roxybrowser as _cfg
+from core.registration_retry_policy import should_auto_retry_registration_failure
 
 logger = logging.getLogger(__name__)
 
@@ -171,7 +172,7 @@ def _apply_data_saver_open_args(params: dict) -> dict:
             args.append(switch)
         params["args"] = args
     except (AttributeError, TypeError, ValueError) as exc:
-        logger.debug("[Roxy] 添加省流量图片启动参数失败，继续使用原参数：%s", exc)
+        logger.debug("[Roxy] Không thể thêm tham số khởi chạy giúp giảm lưu lượng tải ảnh， tiếp tục dùng tham số ban đầu：%s", exc)
     return params
 
 
@@ -196,6 +197,21 @@ def _random_roxy_profile_name() -> str:
     return f"{prefix}-{int(time.time() * 1000)}-{random.randrange(0x10000):04x}"
 
 
+class RoxyOpenError(RuntimeError):
+    """A sanitized failure returned while opening a Roxy profile."""
+
+    def __init__(self, kind: str, *, http_status: int | None = None,
+                 api_code: int | None = None, retryable: bool = False,
+                 registration_retryable: bool = False):
+        self.kind = kind
+        self.http_status = http_status
+        self.api_code = api_code
+        self.retryable = retryable
+        self.registration_retryable = registration_retryable
+        suffix = "; please try again" if registration_retryable else ""
+        super().__init__(f"Roxy API 请求失败: profile open {kind}{suffix}")
+
+
 class RoxyBrowserClient:
     def __init__(self, api_base: str | None = None, token: str | None = None):
         self.api_base = (api_base or _cfg.ROXY_API_BASE).strip()
@@ -212,6 +228,8 @@ class RoxyBrowserClient:
 
     @staticmethod
     def _is_retryable_error(exc: Exception) -> bool:
+        if isinstance(exc, RoxyOpenError):
+            return exc.retryable
         text = str(exc or "").lower()
         return (
             "timeout" in text
@@ -225,20 +243,25 @@ class RoxyBrowserClient:
             or "http 429" in text
         )
 
-    def request(self, method: str, path: str, *, params: dict | None = None, json_body: dict | None = None) -> dict:
+    def request(self, method: str, path: str, *, params: dict | None = None,
+                json_body: dict | None = None, operation: str | None = None) -> dict:
         url = _join_url(self.api_base, path)
         method_u = method.upper()
         # create 超时后服务端可能已创建环境，直接重试可能产生孤儿环境；默认不重试 create。
         is_create = str(path or "").rstrip("/").endswith("/create") or "browser/create" in str(path or "")
+        is_open = operation == "open"
         max_attempts = 1 if is_create else max(1, int(getattr(_cfg, "ROXY_API_RETRIES", 3) or 3))
         base_delay = max(0.5, float(getattr(_cfg, "ROXY_API_RETRY_DELAY", 2) or 2))
         last_exc: Exception | None = None
         for attempt in range(1, max_attempts + 1):
             try:
-                logger.debug(
-                    "[Roxy] %s %s params=%s body=%s attempt=%s/%s",
-                    method, url, params, json_body, attempt, max_attempts,
-                )
+                if is_open:
+                    logger.debug("[Roxy] Opening profile: attempt=%s/%s", attempt, max_attempts)
+                else:
+                    logger.debug(
+                        "[Roxy] %s %s params=%s body=%s attempt=%s/%s",
+                        method, url, params, json_body, attempt, max_attempts,
+                    )
                 resp = self.http.request(
                     method_u,
                     url,
@@ -251,28 +274,77 @@ class RoxyBrowserClient:
                     payload = resp.json()
                 except Exception:  # noqa: BLE001
                     payload = {"raw": text}
+                number = None
+                if is_open and isinstance(payload, dict):
+                    code = payload.get("code")
+                    if type(code) is int and -99999 <= code <= 99999:
+                        number = code
+                    elif isinstance(code, str) and code.isascii() and len(code) <= 6:
+                        try:
+                            number = int(code)
+                        except ValueError:
+                            number = None
                 if not (200 <= resp.status_code < 300):
-                    raise RuntimeError(f"Roxy API 请求失败 {method_u} {path} HTTP {resp.status_code}: {text[:500]}")
+                    error_text = f"Roxy API 请求失败 {method_u} {path} HTTP {resp.status_code}: {text[:500]}"
+                    if is_open:
+                        raise RoxyOpenError(
+                            "http_rejected", http_status=resp.status_code, api_code=number,
+                            retryable=self._is_retryable_error(RuntimeError(error_text)),
+                            registration_retryable=should_auto_retry_registration_failure(
+                                error_text[:800], email_source="", retry_attempt=0, max_attempts=1,
+                            ),
+                        )
+                    raise RuntimeError(error_text)
                 if isinstance(payload, dict):
                     code = payload.get("code")
                     ok = payload.get("ok")
                     success = payload.get("success")
                     if code not in (None, 0, 200, "0", "200") and ok is not True and success is not True:
                         msg = payload.get("msg") or payload.get("message") or payload.get("error") or json.dumps(payload, ensure_ascii=False)[:500]
-                        raise RuntimeError(f"Roxy API 返回失败 {method_u} {path}: {msg}")
+                        error_text = f"Roxy API 返回失败 {method_u} {path}: {msg}"
+                        if is_open:
+                            raise RoxyOpenError(
+                                "api_rejected", http_status=resp.status_code, api_code=number,
+                                retryable=self._is_retryable_error(RuntimeError(error_text)),
+                                registration_retryable=should_auto_retry_registration_failure(
+                                    error_text[:800], email_source="", retry_attempt=0, max_attempts=1,
+                                ),
+                            )
+                        raise RuntimeError(error_text)
                 if attempt > 1:
-                    logger.info("[Roxy] API 重试成功：%s %s attempt=%s/%s", method_u, path, attempt, max_attempts)
+                    if is_open:
+                        logger.info("[Roxy] Profile open retry succeeded: attempt=%s/%s", attempt, max_attempts)
+                    else:
+                        logger.info("[Roxy] API thử lại thành công：%s %s attempt=%s/%s", method_u, path, attempt, max_attempts)
                 return payload if isinstance(payload, dict) else {"data": payload}
             except Exception as exc:
                 last_exc = exc
                 retryable = self._is_retryable_error(exc)
                 if attempt >= max_attempts or not retryable:
+                    if is_open and isinstance(exc, requests.RequestException):
+                        kind = (
+                            "transport_timeout" if isinstance(exc, requests.Timeout) else
+                            "transport_connection" if isinstance(exc, requests.ConnectionError) else
+                            "transport_error"
+                        )
+                        raise RoxyOpenError(
+                            kind, retryable=retryable,
+                            registration_retryable=should_auto_retry_registration_failure(
+                                f"{type(exc).__name__}: {str(exc)[:800]}", email_source="", retry_attempt=0, max_attempts=1,
+                            ),
+                        ) from None
                     raise
                 delay = base_delay * attempt
-                logger.warning(
-                    "[Roxy] API 请求失败，将在 %.1fs 后重试：%s %s attempt=%s/%s error=%s",
-                    delay, method_u, path, attempt, max_attempts, exc,
-                )
+                if is_open:
+                    logger.warning(
+                        "[Roxy] Profile open retry: delay=%s attempt=%s/%s exception=%s",
+                        delay, attempt, max_attempts, type(exc).__name__,
+                    )
+                else:
+                    logger.warning(
+                        "[Roxy] API yêu cầu thất bại， sẽ chờ %.1fs rồi thử lại：%s %s attempt=%s/%s error=%s",
+                        delay, method_u, path, attempt, max_attempts, exc,
+                    )
                 time.sleep(delay)
         raise last_exc or RuntimeError(f"Roxy API 请求失败 {method_u} {path}")
 
@@ -478,21 +550,21 @@ class RoxyBrowserClient:
                 proxy_info = _proxy_url_to_roxy_info(proxy_url)
                 body["proxyInfo"] = proxy_info
                 logger.info(
-                    "[Roxy] 创建环境启用代理池：proxy=%s type=%s host=%s port=%s",
+                    "[Roxy] Dùng nhóm proxy khi tạo hồ sơ：proxy=%s type=%s host=%s port=%s",
                     _mask_proxy(proxy_url),
                     proxy_info.get("protocol") or proxy_info.get("proxyCategory"),
                     proxy_info.get("host"),
                     proxy_info.get("port"),
                 )
             else:
-                logger.warning("[Roxy] 已启用 ROXY_CREATE_USE_PROXY_POOL，但 PROXY_POOL 为空，本次创建环境不设置代理")
+                logger.warning("[Roxy] Đã bật ROXY_CREATE_USE_PROXY_POOL， nhưng PROXY_POOL trống， không đặt proxy khi tạo hồ sơ lần này")
         if not body.get("workspaceId"):
             raise RuntimeError(
                 "Roxy 创建环境需要 workspaceId。请在 config/roxybrowser.py 或 WebUI 的 RoxyBrowser 配置中填写 ROXY_WORKSPACE_ID，"
                 "或直接在 ROXY_PROFILE_CREATE_PAYLOAD 里加入 {'workspaceId': '你的工作区ID'}。"
             )
         logger.info(
-            "[Roxy] 创建环境参数：workspaceId=%s projectId=%s name=%s random_name=%s os=%s osVersion=%s random_os=%s",
+            "[Roxy] Tham số tạo hồ sơ：workspaceId=%s projectId=%s name=%s random_name=%s os=%s osVersion=%s random_os=%s",
             body.get("workspaceId"),
             body.get("projectId") or "-",
             body.get("name") or "-",
@@ -529,7 +601,7 @@ class RoxyBrowserClient:
                     break
                 delay = min(30.0, base_delay * min(attempt, 5))
                 logger.warning(
-                    "[Roxy] 创建环境暂不可用，保留当前任务并在 %.1fs 后重试：attempt=%s error=%s",
+                    "[Roxy] Tạm thời không thể tạo hồ sơ， giữ tác vụ hiện tại và chờ %.1fs rồi thử lại：attempt=%s error=%s",
                     delay,
                     attempt,
                     exc,
@@ -626,7 +698,7 @@ class RoxyBrowserClient:
                     proxy_info = _proxy_url_to_roxy_info(proxy)
                     create_payload = {"proxyInfo": proxy_info}
                     logger.info(
-                        "[Roxy] 创建环境附加显式代理：proxy=%s type=%s host=%s port=%s",
+                        "[Roxy] Dùng proxy được chỉ định khi tạo hồ sơ：proxy=%s type=%s host=%s port=%s",
                         _mask_proxy(proxy),
                         proxy_info.get("protocol") or proxy_info.get("proxyCategory"),
                         proxy_info.get("host"),
@@ -634,7 +706,7 @@ class RoxyBrowserClient:
                     )
                 pid = self.create_profile(create_payload, stop_check=stop_check)
                 created_by_run = True
-                logger.info("[Roxy] 已创建临时环境：%s", pid)
+                logger.info("[Roxy] Đã tạo hồ sơ tạm thời：%s", pid)
                 if proxy_info is not None:
                     self._verify_profile_proxy(pid, proxy_info)
 
@@ -664,15 +736,15 @@ class RoxyBrowserClient:
         # ROXY_OPEN_HEADLESS 是显式开关，优先级应高于 ROXY_OPEN_EXTRA_PARAMS，
         # 否则 extra 里残留 headless=False 会导致 WebUI 保存无头后仍弹窗口。
         params["headless"] = bool(getattr(_cfg, "ROXY_OPEN_HEADLESS", False))
-        logger.info("[Roxy] open 参数：profile=%s headless=%s keep_open=%s", pid, params.get("headless"), getattr(_cfg, "ROXY_KEEP_BROWSER_OPEN", False))
+        logger.info("[Roxy] Opening profile: headless=%s keep_open=%s", params.get("headless"), getattr(_cfg, "ROXY_KEEP_BROWSER_OPEN", False))
         result = self.request(
             _cfg.ROXY_OPEN_METHOD,
             path,
             params=params if _cfg.ROXY_OPEN_METHOD.upper() == "GET" else None,
             json_body=params if _cfg.ROXY_OPEN_METHOD.upper() != "GET" else None,
+            operation="open",
         )
         debugger_address = self._extract_debugger_address(result)
-        logger.info("[Roxy] open 返回摘要: debugger=%s raw=%s", debugger_address, json.dumps(result, ensure_ascii=False)[:800])
         webdriver_url = _first(result, [
             ("webdriver",), ("webDriver",), ("webdriver_url",), ("webdriverUrl",),
             ("selenium",), ("selenium_url",), ("seleniumUrl",),
@@ -683,8 +755,12 @@ class RoxyBrowserClient:
             ("ws",), ("wsEndpoint",), ("ws_endpoint",), ("debuggerWsUrl",),
             ("data", "ws"), ("data", "wsEndpoint"), ("data", "ws_endpoint"), ("data", "debuggerWsUrl"),
         ]) or None
+        logger.info(
+            "[Roxy] Profile open response: debugger=%s webdriver=%s websocket=%s",
+            bool(debugger_address), bool(webdriver_url), bool(ws_endpoint),
+        )
         if not debugger_address and not webdriver_url:
-            raise RuntimeError(f"Roxy 已打开环境但未返回 Selenium/调试地址，请检查 ROXY_OPEN_PATH 或接口响应: {result}")
+            raise RoxyOpenError("ws_only" if ws_endpoint else "missing_endpoint")
         return RoxyOpenResult(
             pid,
             result,
@@ -709,9 +785,9 @@ class RoxyBrowserClient:
                 params=body if str(_cfg.ROXY_CLOSE_METHOD).upper() == "GET" else None,
                 json_body=body if str(_cfg.ROXY_CLOSE_METHOD).upper() != "GET" else None,
             )
-            logger.info("[Roxy] 已关闭环境：%s", profile_id)
+            logger.info("[Roxy] Đã đóng hồ sơ：%s", profile_id)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[Roxy] 关闭环境失败：%s", exc)
+            logger.warning("[Roxy] Không thể đóng hồ sơ：%s", exc)
 
     def delete_profile(self, profile_id: str) -> None:
         if not profile_id:
@@ -729,9 +805,9 @@ class RoxyBrowserClient:
                 params=body if method.upper() == "GET" else None,
                 json_body=body if method.upper() != "GET" else None,
             )
-            logger.info("[Roxy] 已删除环境：%s", profile_id)
+            logger.info("[Roxy] Đã xóa hồ sơ：%s", profile_id)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("[Roxy] 删除环境失败：%s", exc)
+            logger.warning("[Roxy] Không thể xóa hồ sơ：%s", exc)
 
     def cleanup_profile(self, opened: RoxyOpenResult | None) -> None:
         """任务结束清理：关闭窗口；一号一环境时删除本轮创建的 Profile。"""
@@ -751,7 +827,7 @@ class RoxyBrowserClient:
         if should_delete:
             # 删除前尽量确保已关闭；若 keep_open=True 则不删除，便于调试保留现场。
             if keep_open:
-                logger.info("[Roxy] ROXY_KEEP_BROWSER_OPEN=True，跳过删除环境：%s", opened.profile_id)
+                logger.info("[Roxy] ROXY_KEEP_BROWSER_OPEN=True， bỏ qua việc xóa hồ sơ：%s", opened.profile_id)
                 return
             self.delete_profile(opened.profile_id)
 

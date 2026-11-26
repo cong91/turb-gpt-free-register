@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from core.account_export import checkpoint_account_data, save_account_data
+from core.account_persistence import checkpoint_account_data, save_account_data
 
 
 class GmailCdkAccountExportTests(unittest.TestCase):
@@ -80,7 +80,7 @@ class GmailCdkAccountExportTests(unittest.TestCase):
     @patch("core.plan_check_service.enqueue_account_plan_check", return_value={"accepted": True})
     @patch("core.email_provider.mark_email_consumed", return_value=True)
     @patch("core.gmail_123452026_client.get_account_context")
-    @patch("core.account_export._append_batch_archive", return_value="batch")
+    @patch("core.account_archive._append_batch_archive", return_value="batch")
     @patch("core.db.insert_account", return_value=17)
     def test_successful_persistence_saves_source_cdk_before_consuming_reservation(
         self, insert_account, _archive, get_context, mark_consumed, _enqueue
@@ -98,7 +98,7 @@ class GmailCdkAccountExportTests(unittest.TestCase):
 
     @patch("core.remail_client.get_account_context_metadata")
     @patch("core.email_provider.mark_email_consumed", return_value=True)
-    @patch("core.account_export._append_batch_archive", return_value="batch")
+    @patch("core.account_archive._append_batch_archive", return_value="batch")
     @patch("core.db.insert_account", return_value=23)
     def test_successful_persistence_saves_remail_service_metadata(
         self, insert_account, _archive, mark_consumed, get_metadata
@@ -117,6 +117,7 @@ class GmailCdkAccountExportTests(unittest.TestCase):
             access_token="access-token",
             email_source="remail",
             extra={"email_service": {"existing": "value"}},
+            auto_plan_check=False,
         )
 
         self.assertEqual(row_id, 23)
@@ -136,7 +137,7 @@ class GmailCdkAccountExportTests(unittest.TestCase):
 
     @patch("core.otpgmail_client.get_account_context_metadata")
     @patch("core.email_provider.mark_email_consumed", return_value=True)
-    @patch("core.account_export._append_batch_archive", return_value="batch")
+    @patch("core.account_archive._append_batch_archive", return_value="batch")
     @patch("core.db.insert_account", return_value=24)
     def test_successful_persistence_saves_otpmail_order_metadata(
         self, insert_account, _archive, mark_consumed, get_metadata
@@ -154,6 +155,7 @@ class GmailCdkAccountExportTests(unittest.TestCase):
             access_token="access-token",
             email_source="otpmail",
             extra={"email_service": {"existing": "value"}},
+            auto_plan_check=False,
         )
 
         self.assertEqual(row_id, 24)
@@ -172,7 +174,7 @@ class GmailCdkAccountExportTests(unittest.TestCase):
 
     @patch("core.bamboommo_client.get_account_context_metadata")
     @patch("core.email_provider.mark_email_consumed", return_value=True)
-    @patch("core.account_export._append_batch_archive", return_value="batch")
+    @patch("core.account_archive._append_batch_archive", return_value="batch")
     @patch("core.db.insert_account", return_value=25)
     def test_successful_persistence_saves_bamboommo_rental_metadata(
         self, insert_account, _archive, mark_consumed, get_metadata
@@ -192,6 +194,7 @@ class GmailCdkAccountExportTests(unittest.TestCase):
             access_token="access-token",
             email_source="bamboommo",
             extra={"email_service": {"existing": "value"}},
+            auto_plan_check=False,
         )
 
         self.assertEqual(row_id, 25)
@@ -199,7 +202,7 @@ class GmailCdkAccountExportTests(unittest.TestCase):
         mark_consumed.assert_called_once_with("fresh@gmail.com")
 
     def test_batch_archive_uses_canonical_account_line(self):
-        from core import account_export
+        from core import account_archive
 
         with tempfile.TemporaryDirectory() as temp_dir:
             folder = Path(temp_dir)
@@ -211,7 +214,7 @@ class GmailCdkAccountExportTests(unittest.TestCase):
                 "totp_secret": "TOTPSECRET",
                 "original_email_line": "user@example.com----mailbox----client----refresh",
             }):
-                account_export._append_batch_archive(
+                account_archive._append_batch_archive(
                     row_id=7,
                     email="user@example.com",
                     access_token="access-token",
@@ -227,9 +230,9 @@ class GmailCdkAccountExportTests(unittest.TestCase):
             self.assertNotIn("access-token", line)
             self.assertNotIn("mailbox----", line)
 
-    @patch("core.account_export.setup_2fa")
+    @patch("core.twofa_setup.setup_2fa")
     def test_browser_2fa_adapter_uses_existing_context(self, setup_2fa):
-        from core.account_export import setup_2fa_in_browser
+        from core.twofa_setup import setup_2fa_in_browser
 
         setup_2fa.return_value = "SECRET"
         context = object()

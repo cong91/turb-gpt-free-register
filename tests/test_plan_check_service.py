@@ -13,6 +13,13 @@ class PlanCheckWorkerLifecycleTests(unittest.TestCase):
         self._prepare_proxy = patch.object(plan_check_service, "prepare_rotating_proxy_lanes")
         self._prepare_proxy.start()
         self.addCleanup(self._prepare_proxy.stop)
+        self._token_snapshot = patch.object(
+            plan_check_service.db,
+            "get_account_token_snapshot",
+            return_value={"token_generation": None, "access_token": "token"},
+        )
+        self._token_snapshot.start()
+        self.addCleanup(self._token_snapshot.stop)
 
     def test_plan_worker_requires_rotating_or_pool_proxy_when_no_proxy_is_supplied(self):
         payload = {
@@ -50,6 +57,7 @@ class PlanCheckWorkerLifecycleTests(unittest.TestCase):
                 trigger="registration_auto",
                 proxy=None,
                 timezone_offset_min="-",
+                token_generation=None,
             )
 
         self.assertEqual(result, payload)
@@ -106,6 +114,7 @@ class PlanCheckWorkerLifecycleTests(unittest.TestCase):
                 trigger="manual_pay153_promotion",
                 proxy=None,
                 timezone_offset_min="-",
+                token_generation=None,
             )
 
         self.assertEqual(result, second_plan)
@@ -160,10 +169,13 @@ class PlanCheckWorkerLifecycleTests(unittest.TestCase):
                 trigger="registration_auto",
                 proxy="http://proxy.example",
                 timezone_offset_min="-",
+                token_generation=None,
             )
 
         self.assertEqual(result, payload)
-        update_plan.assert_called_once_with(acc_id=1, result=payload)
+        update_plan.assert_called_once_with(
+            acc_id=1, result=payload, expected_email="trial@example.com", expected_token_generation=None,
+        )
         run_pay153.assert_called_once_with(
             account_id=1,
             email="trial@example.com",
@@ -200,6 +212,12 @@ class PlanCheckWorkerLifecycleTests(unittest.TestCase):
 
         try:
             with (
+                patch.object(
+                    plan_check_service.db, "get_account_token_snapshot",
+                    side_effect=lambda account_id, **_kwargs: {
+                        "token_generation": None, "access_token": f"token-{account_id}",
+                    },
+                ),
                 patch.object(plan_check_service.db, "claim_account_plan_check", return_value=True),
                 patch.object(plan_check_service.db, "mark_account_plan_check_running", return_value=True),
                 patch.object(plan_check_service, "check_account_plan", side_effect=fake_check),
@@ -255,6 +273,14 @@ class PlanCheckWorkerLifecycleTests(unittest.TestCase):
 
 
 class RunSyncPlanCheckTests(unittest.TestCase):
+    def setUp(self):
+        snapshot = patch.object(
+            plan_check_service.db, "get_account_token_snapshot",
+            return_value={"token_generation": None, "access_token": "token"},
+        )
+        snapshot.start()
+        self.addCleanup(snapshot.stop)
+
     def test_sync_plan_check_uses_browser_transport_and_persists_result(self):
         from unittest.mock import patch as mock_patch
 

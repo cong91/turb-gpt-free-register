@@ -125,7 +125,7 @@ def _save_domain_health() -> None:
                 encoding="utf-8",
             )
         except OSError as exc:
-            logger.warning("[TinyHost] 保存 domain health 失败：%s", exc)
+            logger.warning("[TinyHost] Lưu domain health thất bại：%s", exc)
 
 
 def _mark_domain_unsupported(domain: str) -> None:
@@ -155,7 +155,7 @@ def mark_domain_supported(email: str) -> bool:
         _SUPPORTED_DOMAINS.add(domain)
         if changed:
             _save_domain_health()
-    logger.info("[TinyHost] domain 已通过 ChatGPT about-you 并保存为 supported: %s", domain)
+    logger.info("[TinyHost] domain đã vượt qua bước ChatGPT about-you và được lưu với trạng thái supported: %s", domain)
     return True
 
 
@@ -204,7 +204,7 @@ def create_account() -> TinyHostAccount:
     user = _random_local_part()
     account = TinyHostAccount(email=f"{user}@{domain}", domain=domain, user=user)
     _CONTEXT_CACHE[_cache_key(account.email)] = account
-    logger.info("[TinyHost] 已生成临时邮箱: %s", account.email)
+    logger.info("[TinyHost] Đã tạo hộp thư tạm thời: %s", account.email)
     return account
 
 
@@ -222,7 +222,7 @@ def release_account(email: str, status: str = "available", note: str | None = No
             _TESTING_DOMAINS.discard(normalized_domain)
     if str(status or "").strip().lower() == "disabled":
         _mark_domain_unsupported(domain)
-    logger.info("[TinyHost] 已释放邮箱上下文: %s（status=%s, note=%s）", email, status, note or "")
+    logger.info("[TinyHost] Đã giải phóng ngữ cảnh hộp thư: %s（status=%s, note=%s）", email, status, note or "")
 
 
 def _timestamp(item: dict) -> float | None:
@@ -283,7 +283,7 @@ def fetch_latest_otp(
     settle_until: float | None = None
     last_error = "收件箱为空或尚未出现新的 OpenAI 验证码"
 
-    logger.info("[TinyHost] 开始轮询邮箱 %s，最长 %ss", target, wait_seconds)
+    logger.info("[TinyHost] Bắt đầu kiểm tra định kỳ hộp thư %s， tối đa %ss", target, wait_seconds)
     while time.monotonic() <= deadline:
         try:
             payload = _request_get(
@@ -316,7 +316,7 @@ def fetch_latest_otp(
                     best_otp = otp
                     best_timestamp = candidate_time
                     settle_until = time.monotonic() + settle
-                    logger.info("[TinyHost] 锁定 OTP 候选，等待 %ss 确认", settle)
+                    logger.info("[TinyHost] Đã chọn OTP ứng viên， chờ %ss để xác nhận", settle)
 
             now = time.monotonic()
             if best_otp and settle_until is not None and now >= settle_until:

@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 
 from core import db, password_change_recovery
-from core.account_export import BrowserPageTransport
+from core.browser_transport import BrowserPageTransport
 from core.account_network import preferred_account_proxy
 from core.browser_profile import configured_browser_profile_provider, open_browser_profile
 from core.password_change import (
@@ -130,7 +130,18 @@ def run_password_change(
         if account_id_value is None:
             return {"ok": False, "persisted": False, "email": item.email, "error": "account id missing"}
         account_id = int(account_id_value)
-    stored_access_token = str((account or {}).get("access_token") or "").strip()
+    token_snapshot = db.get_account_token_snapshot(account_id, expected_email=item.email)
+    if token_snapshot is None:
+        return {
+            "ok": False,
+            "persisted": False,
+            "email": item.email,
+            "account_id": account_id,
+            "retryable": False,
+            "error": "Không thể xác minh quyền phiên trước khi đổi mật khẩu",
+        }
+    stored_access_token = str(token_snapshot.get("access_token") or "").strip()
+    token_generation = token_snapshot.get("token_generation")
     try:
         password_change_recovery.stage(account_id, item.new_password)
     except Exception:
@@ -241,6 +252,8 @@ def run_password_change(
                 token_persisted = db.update_account_access_token(
                     account_id,
                     access_token=access_token,
+                    expected_email=token_snapshot["email"],
+                    expected_token_generation=token_generation,
                 )
             except Exception as exc:  # noqa: BLE001 - keep the change result visible.
                 token_persisted = False

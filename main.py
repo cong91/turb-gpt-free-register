@@ -2,10 +2,14 @@
 ChatGPT 协议注册全流程入口
 串联 12 个步骤，自动完成 ChatGPT 账号注册
 """
+# ai-note: Protocol registration stays in this entrypoint for this pass. Moving
+# it out of the CLI/batch orchestration is deferred to avoid broad import/test
+# churn while the owned 2FA persistence lifecycle is being stabilized.
 import argparse
 import logging
 import sys
 import time
+import uuid
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
@@ -16,15 +20,10 @@ from config import roxybrowser as _roxy_cfg
 
 # 可热改的，按模块属性方式读
 from config import twofa as _twofa_cfg
-from core import db
-from core.account_export import (
-    checkpoint_account_data,
-    create_batch_archive_dir,
-    fetch_session,
-    follow_oauth_callback,
-    save_account_data,
-    setup_2fa_for_registration,
-)
+from core import account_persistence, db
+from core.account_archive import create_batch_archive_dir
+from core.chatgpt_session_auth import fetch_session, follow_oauth_callback
+from core.twofa_setup import setup_2fa
 from core.browser_registry import run_registered_registration
 from core.chatgpt_auth import get_csrf_token, get_providers, signin_openai
 from core.email_provider import wait_for_otp
@@ -96,8 +95,8 @@ def _finalize_registration_session(
     for attempt in range(1, _FINALIZE_SESSION_MAX_ATTEMPTS + 1):
         try:
             logger.info(
-                f"[登录态] 完成 OAuth 回调并拉取 Token：{email} "
-                f"(尝试 {attempt}/{_FINALIZE_SESSION_MAX_ATTEMPTS})"
+                f"[Phiên đăng nhập] Hoàn tất callback OAuth và lấy Token: {email} "
+                f"(lần thử {attempt}/{_FINALIZE_SESSION_MAX_ATTEMPTS})"
             )
             follow_oauth_callback(session, continue_url, referer=callback_referer)
             human_delay("post_auth")
@@ -105,7 +104,7 @@ def _finalize_registration_session(
             access_token = session_info.get("accessToken")
             if not access_token:
                 raise RuntimeError("session 响应缺少 accessToken")
-            logger.info(f"[登录态] 已拿到 accessToken：{email}")
+            logger.info(f"[Phiên đăng nhập] Đã lấy được accessToken: {email}")
             return session_info, access_token
         except Exception as exc:  # noqa: BLE001 - OAuth finalization has bounded retries.
             last_exc = exc
@@ -113,8 +112,8 @@ def _finalize_registration_session(
                 break
             backoff = _FINALIZE_SESSION_BACKOFF_BASE ** (attempt - 1)
             logger.warning(
-                f"[登录态] 回调或拉取 Token 失败：{email}，"
-                f"{type(exc).__name__}: {str(exc)[:180]}，{backoff:.1f}s 后重试"
+                f"[Phiên đăng nhập] Callback hoặc lấy Token thất bại: {email}, "
+                f"{type(exc).__name__}: {str(exc)[:180]}, thử lại sau {backoff:.1f}s"
             )
             time.sleep(backoff)
 
@@ -149,7 +148,7 @@ def prepare_registration_inputs() -> tuple[str | None, str, str]:
             else input("请输入显示名称: ").strip()
         )
         if _email_cfg.USE_EMAIL_SERVICE:
-            logger.debug(f"自动生成显示名称: {name}")
+            logger.debug(f"Tự động tạo tên hiển thị: {name}")
 
     if not name:
         raise RuntimeError("显示名称不能为空")
@@ -251,7 +250,7 @@ def _run_registration_impl(
     """Dispatch registration through the canonical browser registry."""
     driver_mode = _roxy_cfg.REGISTRATION_DRIVER
     if proxy and proxy_lane_id is not None:
-        logger.info("[RotatingProxy] registration lane=%s 已分配 proxy lease", proxy_lane_id)
+        logger.info("[RotatingProxy] registration lane=%s đã được cấp proxy lease", proxy_lane_id)
     return run_registered_registration(
         driver_mode,
         email=email,
@@ -281,7 +280,7 @@ def _run_protocol_registration(
     session = BrowserSession(proxy=proxy)
 
     # 从代理 URL 中抽取 sid 段做日志，避免把账号密码完整打印
-    proxy_label = "无"
+    proxy_label = "không có"
     if session.proxy:
         # 形如 socks5h://user-region-JP-sid-XXXX-t-5:pass@host:port
         try:
@@ -291,14 +290,14 @@ def _run_protocol_registration(
             )
             proxy_label = f"{session.proxy.split('://')[0]}://...sid-{sid_part}...@{session.proxy.split('@')[-1]}"
         except (AttributeError, IndexError, ValueError):
-            proxy_label = "已配置"
+            proxy_label = "đã cấu hình"
 
     if not birthday:
         birthday = generate_random_birthday()
 
-    logger.info(f"[注册] 开始：{email}，代理={proxy_label}")
-    logger.info(f"[注册] 本次随机生日: {birthday}")
-    logger.debug(f"[注册] 设备ID={session.device_id}，会话日志ID={session.auth_session_logging_id}")
+    logger.info(f"[Đăng ký] Bắt đầu: {email}, proxy={proxy_label}")
+    logger.info(f"[Đăng ký] Ngày sinh ngẫu nhiên: {birthday}")
+    logger.debug(f"[Đăng ký] ID thiết bị={session.device_id}, ID nhật ký phiên={session.auth_session_logging_id}")
 
     create_acknowledged = False
     account_id: int | None = None
@@ -354,14 +353,14 @@ def _run_protocol_registration(
         for otp_attempt in range(1, max_otp_attempts + 1):
             if current_otp is None:
                 if _email_cfg.USE_EMAIL_SERVICE:
-                    logger.info(f"[OTP] 等待验证码：{email}（第 {otp_attempt}/{max_otp_attempts} 次）")
+                    logger.info(f"[OTP] Đang chờ mã xác minh: {email} (lần {otp_attempt}/{max_otp_attempts})")
                     wait_kwargs = {"after_ts": otp_after_ts}
                     if previous_submitted_otp:
                         wait_kwargs["before_code"] = previous_submitted_otp
                     current_otp = wait_for_otp(email, **wait_kwargs)
                 else:
                     logger.info("")
-                    logger.info(f"[OTP] 请检查邮箱，输入收到的 6 位验证码（第 {otp_attempt}/{max_otp_attempts} 次）:")
+                    logger.info(f"[OTP] Vui lòng kiểm tra email và nhập mã xác minh 6 chữ số đã nhận (lần {otp_attempt}/{max_otp_attempts}):")
                     current_otp = input(">>> 验证码: ").strip()
 
             human_delay("otp_input")
@@ -381,7 +380,7 @@ def _run_protocol_registration(
             except EmailOtpInvalidError as exc:
                 if otp_attempt >= max_otp_attempts:
                     raise
-                logger.warning(f"[OTP] 验证码错误/过期：{str(exc)[:180]}，准备重新发送并重新获取验证码")
+                logger.warning(f"[OTP] Mã xác minh sai hoặc hết hạn: {str(exc)[:180]}, sẽ gửi và lấy lại mã xác minh")
                 previous_submitted_otp = current_otp
                 otp_after_ts = time.time()
                 send_email_otp(session)
@@ -408,7 +407,7 @@ def _run_protocol_registration(
             or page.get("url")
         )
         logger.info(
-            f"[步骤10] 后续分支判断: page_type={page_type or '空'}, "
+            f"[Bước 10] Xác định nhánh tiếp theo: page_type={page_type or 'trống'}, "
             f"has_continue_url={bool(otp_continue_url)}"
         )
 
@@ -426,7 +425,7 @@ def _run_protocol_registration(
         if page_type == "external_url" or direct_oauth_after_otp:
             if not otp_continue_url:
                 raise RuntimeError(f"OTP external_url 响应缺少可跟随 URL，无法继续: {validate_result}")
-            logger.info(f"[注册] OTP 后进入 OAuth 回调分支，跳过 create_account：{email}")
+            logger.info(f"[Đăng ký] Sau OTP, chuyển sang nhánh callback OAuth và bỏ qua create_account: {email}")
             create_acknowledged = True
             session_info, access_token = _finalize_registration_session(
                 session,
@@ -451,7 +450,7 @@ def _run_protocol_registration(
                         f"page_type={page_type}, resp={validate_result}"
                     )
                 logger.warning(
-                    f"[步骤10] 未知 page_type={page_type}，但 continue_url 指向 about-you，继续 create_account"
+                    f"[Bước 10] Không nhận diện được page_type={page_type}, nhưng continue_url trỏ đến about-you, tiếp tục create_account"
                 )
 
             # 先真实导航到 about-you，让 auth session/page state 与 create_account 一致。
@@ -470,7 +469,7 @@ def _run_protocol_registration(
             create_result = create_account(session, name, birthday, sentinel_header_11, so_header_11)
             create_acknowledged = True
 
-            logger.info(f"[注册] 创建接口已通过：{email}，继续完成 OAuth 回调")
+            logger.info(f"[Đăng ký] Lệnh gọi API tạo tài khoản đã thành công: {email}, tiếp tục hoàn tất callback OAuth")
             human_delay("post_auth")
 
             # 步骤12.5: 跟随 create_account 返回的 continue_url 完成 OAuth 回调
@@ -493,7 +492,7 @@ def _run_protocol_registration(
 
         from core.email_provider import resolve_email_source
 
-        account_id = checkpoint_account_data(
+        account_id = account_persistence.checkpoint_account_data(
             email=email,
             access_token=access_token,
             email_source=resolve_email_source(email),
@@ -509,51 +508,108 @@ def _run_protocol_registration(
                 "registration_password": "",
             },
         )
-        logger.info("[检查点] token 已保存：账号ID=%s，2FA=pending", account_id)
+        logger.info("[Điểm lưu] Đã lưu token: ID tài khoản=%s, 2FA=pending", account_id)
 
         # ==================== 阶段7: 设置 2FA（受 config.ENABLE_2FA 控制）====================
         totp_secret = None
         twofa_status = "disabled"
         twofa_error = None
+        setup_owner = None
+        setup_generation = None
         if _twofa_cfg.ENABLE_2FA:
-            # 注册完成后先用邮箱 OTP re-auth，再 enroll TOTP → activate
+            enrollment_started = False
+
+            def mark_enrollment_started() -> None:
+                nonlocal enrollment_started
+                enrollment_started = True
+
             try:
-                totp_secret = setup_2fa_for_registration(session, email)
+                snapshot = db.get_account(account_id)
+                if (not isinstance(snapshot, dict)
+                    or str(snapshot.get("email") or "").strip().casefold() != email.strip().casefold()
+                    or str(snapshot.get("registration_password") or "") != ""):
+                    raise RuntimeError("账号状态或注册密码已变化，未开始 2FA")
+                setup_owner = uuid.uuid4().hex
+                claim = db.claim_twofa_change(
+                    email=email, owner_id=setup_owner, expected_account_id=account_id,
+                    expected_totp_secret="", expected_generation=snapshot.get("twofa_generation"),
+                    registration_password="", purpose="setup",
+                )
+                if not claim:
+                    raise RuntimeError("账号状态已变化或正在处理，未开始 2FA")
+                setup_generation = claim.get("generation")
+                if (claim.get("account_id") != account_id or claim.get("created") is not False
+                    or not isinstance(setup_generation, str) or not setup_generation):
+                    raise RuntimeError("无法确认 2FA 占用状态，请人工核对")
+                claimed = db.get_account(account_id)
+                if (not isinstance(claimed, dict)
+                    or str(claimed.get("email") or "").strip().casefold() != email.strip().casefold()
+                    or str(claimed.get("registration_password") or "") != ""
+                    or claimed.get("twofa_generation") != setup_generation
+                    or claimed.get("credential_generation") != snapshot.get("credential_generation")):
+                    raise RuntimeError("账号凭证或状态已变化，未开始 2FA")
+                totp_secret = setup_2fa(
+                    session, email, reauth=True, retry_enroll=False,
+                    _on_enrollment_start=mark_enrollment_started,
+                )
+                if not isinstance(totp_secret, str) or not totp_secret.strip():
+                    enrollment_started = True
+                    raise RuntimeError("2FA 结果缺少密钥，请人工核对")
+                enrollment_started = True
+                from core.account_save_metadata import prepare_account_save_metadata
+
+                email_source = resolve_email_source(email)
+                metadata = prepare_account_save_metadata(email, email_source, {
+                    "user": session_info.get("user"),
+                    "account": session_info.get("account"),
+                    "expires": session_info.get("expires"),
+                    "device_id": session.device_id,
+                    "sentinel_sid": getattr(session, "sentinel_sid", None),
+                    "browser_profile": getattr(session, "browser_profile", None),
+                    "registration_password": "",
+                    "registration_driver": "protocol",
+                    "twofa_status": "active",
+                    "twofa_error": None,
+                })
+                if not db.finish_twofa_setup(
+                    account_id, owner_id=setup_owner, expected_email=email, expected_totp_secret="",
+                    expected_generation=setup_generation, totp_secret=totp_secret,
+                    access_token=access_token, extra=metadata["extra"], email_source=email_source,
+                    proxy_used=session.proxy or None,
+                    registration_ip=(getattr(session, "exit_geo", {}) or {}).get("ip"),
+                    account_locale=metadata["account_locale"] or None,
+                    account_country=metadata["account_country"] or None,
+                    account_locale_source=metadata["account_locale_source"] or None,
+                    source_cdk=metadata["source_cdk"],
+                ):
+                    raise RuntimeError("2FA 已激活但无法确认保存，请人工核对")
                 twofa_status = "active"
-            except Exception as exc:  # noqa: BLE001 - provider failure is recorded and flow continues.
+            except Exception as exc:  # noqa: BLE001 - preserve the checkpoint and any uncertain claim.
                 twofa_status = "failed"
                 twofa_error = f"{type(exc).__name__}: {str(exc)[:300]}"
-                logger.error(f"2FA 设置失败: {twofa_error}")
-                db.update_account_2fa(account_id, status="failed", error=twofa_error)
-                try:
-                    from core.registration_auto_pay153 import (
-                        enqueue_registration_auto_pay153,
-                    )
-
-                    enqueue_registration_auto_pay153(
-                        account_id=account_id,
-                        email=email,
-                        access_token=access_token,
-                        proxy=session.proxy or None,
-                    )
-                except Exception as queue_exc:  # noqa: BLE001 - preserve the checkpointed account.
-                    logger.warning(
-                        "[PAY.153][注册后] 2FA 失败后的自动任务未入队: %s: %s",
-                        type(queue_exc).__name__,
-                        str(queue_exc)[:180],
-                    )
+                if setup_owner and setup_generation and not enrollment_started:
+                    try:
+                        released = db.release_twofa_change(
+                            account_id, owner_id=setup_owner, expected_email=email,
+                            expected_totp_secret="", expected_generation=setup_generation,
+                            failure_error=twofa_error,
+                        )
+                    except Exception as release_exc:  # noqa: BLE001 - an uncertain release remains blocked.
+                        logger.warning("[2FA] Không thể giải phóng quyền giữ chỗ: %s", type(release_exc).__name__)
+                        released = False
+                    if not released:
+                        twofa_error = "Không thể xác nhận đã giải phóng quyền giữ chỗ 2FA, hãy kiểm tra thủ công"
+                elif enrollment_started:
+                    twofa_error = "Chưa xác nhận kết quả kích hoạt hoặc lưu 2FA, hãy kiểm tra thủ công và không tự động thử lại"
+                logger.error("Thiết lập 2FA thất bại: %s", twofa_error)
                 return {
-                    "success": False,
-                    "email": email,
-                    "account_id": account_id,
-                    "access_token": access_token,
-                    "totp_secret": None,
-                    "twofa_status": twofa_status,
-                    "twofa_error": twofa_error,
+                    "success": False, "email": email, "account_id": account_id,
+                    "access_token": access_token, "totp_secret": None,
+                    "twofa_status": twofa_status, "twofa_error": twofa_error,
                     "error": f"2FA 设置失败，账号已保存：{twofa_error}",
                 }
         else:
-            logger.debug("已跳过 2FA 设置 (config.ENABLE_2FA=False)")
+            logger.debug("Đã bỏ qua thiết lập 2FA (config.ENABLE_2FA=False)")
 
 
         # ==================== 阶段 7.5: 套餐检查 → Codex OAuth ====================
@@ -583,42 +639,82 @@ def _run_protocol_registration(
 
         if codex_result.get("ok"):
             logger.info(
-                f"[Codex] 成功：{email}，file={codex_result.get('file_path')}，"
+                f"[Codex] Thành công: {email}, file={codex_result.get('file_path')}, "
                 f"callback={codex_result.get('callback_url')}"
             )
         elif codex_result.get("status") == "skipped":
-            logger.info(f"[Codex] 跳过：{email}，原因={codex_result.get('message')}")
+            logger.info(f"[Codex] Bỏ qua: {email}, lý do={codex_result.get('message')}")
         else:
             logger.warning(
-                f"[Codex] 失败：{email}，原因={codex_result.get('message')}"
+                f"[Codex] Thất bại: {email}, lý do={codex_result.get('message')}"
             )
 
         # ==================== 阶段8: 持久化账号 ====================
         from core.email_provider import resolve_email_source
-        account_id = save_account_data(
-            email=email,
-            access_token=access_token,
-            totp_secret=totp_secret,
-            email_source=resolve_email_source(email),
-            proxy_used=session.proxy or None,
-            registration_ip=(getattr(session, "exit_geo", {}) or {}).get("ip"),
-            batch_dir=batch_dir,
-            auto_plan_check=False,
-            extra={
-                "user": session_info.get("user"),
-                "account": session_info.get("account"),
-                "expires": session_info.get("expires"),
-                "device_id": session.device_id,
-                "sentinel_sid": getattr(session, "sentinel_sid", None),
-                "browser_profile": getattr(session, "browser_profile", None),
-                "registration_driver": "protocol",
-                "twofa_status": twofa_status,
-                "twofa_error": twofa_error,
-                "codex": codex_result,
-            },
-        )
+        if setup_generation:
+            try:
+                from core.account_archive import _append_batch_archive
+                from core.email_provider import mark_email_consumed
 
-        logger.info(f"[完成] {email}，账号ID={account_id}，Token={access_token[:16]}...")
+                if not db.update_twofa_setup_metadata(
+                    account_id,
+                    owner_id=setup_owner,
+                    expected_email=email,
+                    expected_totp_secret=totp_secret,
+                    expected_generation=setup_generation,
+                    updates={"codex": codex_result},
+                ):
+                    raise RuntimeError("无法确认 2FA 后置元数据保存")
+                mark_email_consumed(email)
+                _append_batch_archive(
+                    row_id=account_id, email=email, access_token=access_token,
+                    totp_secret=totp_secret, email_source=email_source, proxy_used=session.proxy or None,
+                    extra={**metadata["extra"], "codex": codex_result}, batch_dir=batch_dir,
+                )
+                if not db.finalize_twofa_setup(
+                    account_id, owner_id=setup_owner, expected_email=email,
+                    expected_totp_secret=totp_secret, expected_generation=setup_generation,
+                ):
+                    raise RuntimeError("无法确认 2FA 最终保存")
+            except Exception as exc:  # noqa: BLE001 - retain the committed claim for reconciliation.
+                logger.error("[2FA] Lưu trữ cục bộ hoặc xác nhận cuối cùng thất bại: %s", type(exc).__name__)
+                twofa_error = "2FA đã lưu nhưng lưu trữ cục bộ hoặc xác nhận cuối thất bại, hãy kiểm tra thủ công"
+                return {
+                    "success": False, "partial_success": True, "email": email,
+                    "account_id": account_id, "access_token": access_token,
+                    "totp_secret": totp_secret, "twofa_status": "active", "twofa_error": twofa_error,
+                    "codex": codex_result, "error": twofa_error,
+                }
+        else:
+            account_id = account_persistence.save_account_data(
+                email=email,
+                access_token=access_token,
+                totp_secret=totp_secret,
+                email_source=resolve_email_source(email),
+                proxy_used=session.proxy or None,
+                registration_ip=(getattr(session, "exit_geo", {}) or {}).get("ip"),
+                batch_dir=batch_dir,
+                auto_plan_check=False,
+                extra={
+                    "user": session_info.get("user"),
+                    "account": session_info.get("account"),
+                    "expires": session_info.get("expires"),
+                    "device_id": session.device_id,
+                    "sentinel_sid": getattr(session, "sentinel_sid", None),
+                    "browser_profile": getattr(session, "browser_profile", None),
+                    "registration_driver": "protocol",
+                    "twofa_status": twofa_status,
+                    "twofa_error": twofa_error,
+                    "codex": codex_result,
+                },
+            )
+
+        logger.info(
+            "[Hoàn tất] %s, ID tài khoản=%s, token đã lưu=%s",
+            email,
+            account_id,
+            bool(access_token),
+        )
 
         # ==================== 阶段9: 后置自动触发 flow ====================
         # 只有走完回调、拿到 token 并保存成功的账号，才会触发 flow。
@@ -632,18 +728,18 @@ def _run_protocol_registration(
 
         if flow_result.get("ok"):
             logger.info(
-                f"[Flow] 成功：{email}，HTTP={flow_result.get('http_status')}, "
-                f"flow_id={flow_result.get('flow_id') or '未解析'}"
+                f"[Flow] Thành công: {email}, HTTP={flow_result.get('http_status')}, "
+                f"flow_id={flow_result.get('flow_id') or 'chưa phân tích'}"
             )
         elif flow_result.get("status") == "skipped":
-            logger.info(f"[Flow] 跳过：{email}，原因={flow_result.get('message')}")
+            logger.info(f"[Flow] Bỏ qua: {email}, lý do={flow_result.get('message')}")
         else:
             logger.warning(
-                f"[Flow] 失败：{email}，HTTP={flow_result.get('http_status') or '无'}, "
-                f"原因={flow_result.get('message')}"
+                f"[Flow] Thất bại: {email}, HTTP={flow_result.get('http_status') or 'không có'}, "
+                f"lý do={flow_result.get('message')}"
             )
 
-        logger.debug(f"[完成] TOTP Secret: {totp_secret or '(未设置)'}")
+        logger.debug("[Hoàn tất] TOTP secret đã lưu=%s", bool(totp_secret))
 
         # 注册任务的成功判定：账号本身(注册+token)+Codex 授权都成功才算 success。
         # Codex 失败时账号仍保存（token 拿到了、有补跑机会），但任务状态标失败，
@@ -652,8 +748,8 @@ def _run_protocol_registration(
         task_success = codex_ok
         task_error = None
         if not task_success:
-            task_error = f"Codex 未完成: {codex_result.get('message', '未知')}"
-            logger.warning(f"[任务结果] {email} 账号已保存但任务标失败，原因: {task_error}")
+            task_error = f"Codex chưa hoàn tất: {codex_result.get('message', 'không xác định')}"
+            logger.warning(f"[Kết quả tác vụ] Tài khoản {email} đã được lưu nhưng tác vụ bị đánh dấu thất bại, lý do: {task_error}")
 
         return {"success": task_success, "email": email, "account_id": account_id,
                 "access_token": access_token, "totp_secret": totp_secret,
@@ -662,8 +758,8 @@ def _run_protocol_registration(
                 "error": task_error}
 
     except Exception as e:
-        logger.error(f"[失败] {email}: {type(e).__name__}: {e}")
-        logger.debug("详细错误信息:", exc_info=True)
+        logger.error(f"[Thất bại] {email}: {type(e).__name__}: {e}")
+        logger.debug("Chi tiết lỗi:", exc_info=True)
         # 邮箱状态回收策略，三种情况：
         #   1. 账号已废（account_deactivated 等）：邮箱素材本身不可用，标 failed 直接剔除。
         #   2. 创建接口通过后失败：远端已消耗这个邮箱，直接废弃，避免重复注册。
@@ -680,30 +776,30 @@ def _run_protocol_registration(
 
                 alias_provider = get_batch_account_context(email) is not None
         except Exception as exc:
-            logger.debug("[邮箱] failed to inspect alias provider: %s", exc, exc_info=True)
+            logger.debug("[Email] failed to inspect alias provider: %s", exc, exc_info=True)
         try:
             if email:
                 from core.email_provider import release_email
                 if account_dead or create_acknowledged or alias_provider:
                     if account_dead:
-                        note = f"账号已废弃，邮箱不可用: {str(e)[:180]}"
-                        reason = "账号已废弃"
+                        note = f"Tài khoản đã bị vô hiệu hóa, email không còn dùng được: {str(e)[:180]}"
+                        reason = "tài khoản đã bị vô hiệu hóa"
                     elif create_acknowledged:
                         note = f"创建接口已通过但后续失败，已废弃: {str(e)[:180]}"
-                        reason = "创建后失败"
+                        reason = "thất bại sau khi tạo"
                     else:
                         note = f"注册 alias 已失败，禁止复用: {str(e)[:180]}"
-                        reason = "注册 alias 不再复用"
+                        reason = "alias đăng ký không được dùng lại"
                     src = release_email(
                         email, status="failed",
                         note=note,
                     )
-                    logger.warning(f"[邮箱:{src}] {email} {reason}，标记为 failed，不再重新注册")
+                    logger.warning(f"[Email:{src}] {email} {reason}, đánh dấu failed, không đăng ký lại")
                 else:
-                    src = release_email(email, status="available", note=f"上次失败: {str(e)[:180]}")
-                    logger.info(f"[邮箱:{src}] {email} 已恢复 available")
+                    src = release_email(email, status="available", note=f"Lần trước thất bại: {str(e)[:180]}")
+                    logger.info(f"[Email:{src}] {email} đã trở lại trạng thái available")
         except Exception as exc:
-            logger.debug("[邮箱] failed to update provider state: %s", exc, exc_info=True)
+            logger.debug("[Email] failed to update provider state: %s", exc, exc_info=True)
         return {"success": False, "email": email, "error": str(e)}
 
 
@@ -719,32 +815,32 @@ def main():
     configure_logging(args.verbose)
 
     if args.count < 1:
-        logger.error("注册数量必须大于 0")
+        logger.error("Số lượt đăng ký phải lớn hơn 0")
         sys.exit(1)
 
     if args.workers < 1:
-        logger.error("并发线程数必须大于 0")
+        logger.error("Số luồng đồng thời phải lớn hơn 0")
         sys.exit(1)
 
     if args.count > 1 and REGISTER_EMAIL:
-        logger.error("config.REGISTER_EMAIL 已固定邮箱，不适合批量注册；请留空后再使用 --count")
+        logger.error("config.REGISTER_EMAIL đã đặt email cố định, không phù hợp với đăng ký hàng loạt; hãy để trống trước khi dùng --count")
         sys.exit(1)
 
     if args.workers > 1 and not _email_cfg.USE_EMAIL_SERVICE:
-        logger.error("多线程注册需要启用 Outlook 自动取件；请开启 USE_EMAIL_SERVICE 或改用 --workers 1")
+        logger.error("Đăng ký đa luồng cần tự động lấy thư Outlook; hãy bật USE_EMAIL_SERVICE hoặc dùng --workers 1")
         sys.exit(1)
 
     if args.workers > args.count:
-        logger.info(f"[批量] 并发线程数 {args.workers} 大于目标数量，已按 {args.count} 个任务执行")
+        logger.info(f"[Hàng loạt] Số luồng đồng thời {args.workers} vượt quá số lượng mục tiêu, sẽ chạy theo {args.count} tác vụ")
         args.workers = args.count
 
     if args.workers > 1:
         batch_dir = create_batch_archive_dir(args.count, args.workers)
-        logger.info("[批量] 账号数据将直接写入 SQLite")
+        logger.info("[Hàng loạt] Dữ liệu tài khoản sẽ được ghi trực tiếp vào SQLite")
         results = run_parallel_batch(args.count, args.workers, args.delay, args.continue_on_fail, batch_dir)
     else:
         batch_dir = create_batch_archive_dir(args.count, args.workers)
-        logger.info("[批量] 账号数据将直接写入 SQLite")
+        logger.info("[Hàng loạt] Dữ liệu tài khoản sẽ được ghi trực tiếp vào SQLite")
         results = run_serial_batch(args.count, args.delay, args.continue_on_fail, batch_dir)
 
     success_count = sum(1 for r in results if _is_success(r))
@@ -780,20 +876,20 @@ def main():
         and isinstance(r.get("codex"), dict)
         and r["codex"].get("status") == "skipped"
     )
-    logger.info(f"[批量] 完成：成功 {success_count} / 尝试 {len(results)} / 目标 {args.count}")
+    logger.info(f"[Hàng loạt] Hoàn tất: thành công {success_count} / đã thử {len(results)} / mục tiêu {args.count}")
     if success_count:
         logger.info(
-            f"[批量] Flow：成功 {flow_success_count} / 失败 {flow_failed_count} / 跳过 {flow_skipped_count}"
+            f"[Hàng loạt] Flow: thành công {flow_success_count} / thất bại {flow_failed_count} / bỏ qua {flow_skipped_count}"
         )
         logger.info(
-            f"[批量] Codex：成功 {codex_success_count} / 失败 {codex_failed_count} / 跳过 {codex_skipped_count}"
+            f"[Hàng loạt] Codex: thành công {codex_success_count} / thất bại {codex_failed_count} / bỏ qua {codex_skipped_count}"
         )
     sys.exit(0 if success_count == args.count else 1)
 
 
 def run_one_batch_item(index: int, total: int, batch_dir=None, proxy_lane_id: int | None = None) -> dict:
     """执行批量注册中的一个任务，返回结构化结果。"""
-    logger.info(f"[批量] 开始第 {index + 1}/{total} 个注册")
+    logger.info(f"[Hàng loạt] Bắt đầu lượt đăng ký {index + 1}/{total}")
     try:
         email, name, birthday = prepare_registration_inputs()
         return run_registration(
@@ -805,8 +901,8 @@ def run_one_batch_item(index: int, total: int, batch_dir=None, proxy_lane_id: in
             lease_owner_id=f"registration-batch:{index}:{email}",
         )
     except Exception as exc:
-        logger.error(f"[批量] 第 {index + 1} 个注册准备阶段失败: {type(exc).__name__}: {exc}")
-        logger.debug("准备阶段错误详情:", exc_info=True)
+        logger.error(f"[Hàng loạt] Lượt đăng ký thứ {index + 1} thất bại ở bước chuẩn bị: {type(exc).__name__}: {exc}")
+        logger.debug("Chi tiết lỗi ở bước chuẩn bị:", exc_info=True)
         return {"success": False, "error": str(exc)}
 
 
@@ -824,11 +920,11 @@ def run_serial_batch(count: int, delay: float, continue_on_fail: bool, batch_dir
         result = run_one_batch_item(index, count, batch_dir)
         results.append(result)
         if not _is_success(result) and not continue_on_fail:
-            logger.error("[批量] 当前账号失败，已停止。需要继续跑可加 --continue-on-fail")
+            logger.error("[Hàng loạt] Đăng ký tài khoản hiện tại thất bại, đã dừng. Thêm --continue-on-fail để tiếp tục khi có lỗi")
             break
 
         if delay > 0 and index < count - 1:
-            logger.info(f"[批量] 等待 {delay} 秒后继续")
+            logger.info(f"[Hàng loạt] Chờ {delay} giây rồi tiếp tục")
             time.sleep(delay)
     return results
 
@@ -841,7 +937,7 @@ def run_parallel_batch(
     batch_dir=None,
 ) -> list[dict]:
     """使用线程池并发执行批量注册。"""
-    logger.info(f"[批量] 启用多线程注册：目标 {count}，并发 {workers}")
+    logger.info(f"[Hàng loạt] Bật đăng ký đa luồng: mục tiêu {count}, số luồng đồng thời {workers}")
     from core.rotating_proxy_runtime import (
         REGISTRATION_PROXY_SCOPE,
         prepare_rotating_proxy_lanes,
@@ -850,7 +946,7 @@ def run_parallel_batch(
     if count > 0:
         prepare_rotating_proxy_lanes(min(max(1, workers), count), scope=REGISTRATION_PROXY_SCOPE)
     if delay > 0:
-        logger.info(f"[批量] 并发模式下 --delay={delay} 表示提交任务之间的错峰间隔")
+        logger.info(f"[Hàng loạt] Trong chế độ đa luồng, --delay={delay} là khoảng cách giữa các lần gửi tác vụ")
 
     results: list[dict] = []
     future_to_index = {}
@@ -885,14 +981,14 @@ def run_parallel_batch(
                 try:
                     result = future.result()
                 except Exception as exc:
-                    logger.error(f"[批量] 第 {index + 1}/{count} 个注册线程异常: {type(exc).__name__}: {exc}")
-                    logger.debug("线程错误详情:", exc_info=True)
+                    logger.error(f"[Hàng loạt] Luồng đăng ký thứ {index + 1}/{count} gặp lỗi: {type(exc).__name__}: {exc}")
+                    logger.debug("Chi tiết lỗi của luồng:", exc_info=True)
                     result = {"success": False, "error": str(exc)}
                 results.append(result)
 
                 if not _is_success(result) and not continue_on_fail:
                     stop_submitting = True
-                    logger.error("[批量] 当前账号失败，已停止提交新任务。已开始的任务会继续跑完。")
+                    logger.error("[Hàng loạt] Đăng ký tài khoản hiện tại thất bại, đã dừng gửi tác vụ mới. Các tác vụ đã bắt đầu vẫn chạy đến khi hoàn tất.")
 
             while len(future_to_index) < workers and submit_next(executor):
                 pass

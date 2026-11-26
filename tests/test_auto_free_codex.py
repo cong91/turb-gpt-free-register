@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from unittest.mock import patch
 
 from config import register as register_config
-from core import account_export, plan_check_service, registration_service
+from core import account_persistence, plan_check_service, registration_service
 
 
 class AutoFreeCodexTests(unittest.TestCase):
@@ -31,7 +31,7 @@ class AutoFreeCodexTests(unittest.TestCase):
 
     @patch("core.plan_check_service.enqueue_account_plan_check", return_value={"accepted": True})
     @patch("core.email_provider.mark_email_consumed", return_value=True)
-    @patch("core.account_export._append_batch_archive", return_value="batch")
+    @patch("core.account_archive._append_batch_archive", return_value="batch")
     @patch("core.db.insert_account", return_value=7)
     def test_option_also_enables_registration_plan_check(
         self, insert_account, _archive, _mark_consumed, enqueue_plan
@@ -41,7 +41,7 @@ class AutoFreeCodexTests(unittest.TestCase):
             patch.object(register_config, "AUTO_CODEX_FOR_FREE_AFTER_REGISTER", True),
             patch("config.roxybrowser.REGISTRATION_DRIVER", "protocol"),
         ):
-            account_export.save_account_data(
+            account_persistence.save_account_data(
                 email="free@example.com",
                 access_token="token",
                 auto_plan_check=None,

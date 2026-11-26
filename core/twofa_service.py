@@ -9,7 +9,7 @@ from pathlib import Path
 from config import email as _email_cfg
 from config import twofa as _twofa_cfg
 from core import db
-from core.account_export import setup_2fa
+from core.twofa_setup import setup_2fa
 from core.rotating_proxy_runtime import (
     TWOFA_SETUP_PROXY_SCOPE,
     prepare_rotating_proxy_lanes,
@@ -141,33 +141,33 @@ def _run_twofa(
         fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"))
         fh.addFilter(lambda record: record.threadName == thread_name)
         root_logger.addHandler(fh)
-        logger.info("[2FA] 开始后台设置：email=%s trigger=%s", email, trigger)
+        logger.info("[2FA] Bắt đầu thiết lập chạy nền：email=%s trigger=%s", email, trigger)
         real_proxy, rotating_proxy = _resolve_twofa_proxy(
             proxy,
             proxy_lane_id=proxy_lane_id,
         )
         session = BrowserSession(proxy=real_proxy, fingerprint_seed=f"account:{email.lower()}")
-        _append_log(email, f"[2FA] 会话创建完成：proxy={session.proxy or 'direct'} device_id={session.device_id}")
-        _append_log(email, f"[2FA] 指纹摘要：{session.fingerprint_summary_text()}")
+        _append_log(email, f"[2FA] Đã tạo phiên: proxy={'configured' if session.proxy else 'direct'} device_id={session.device_id}")
+        _append_log(email, f"[2FA] Tóm tắt dấu vân tay: {session.fingerprint_summary_text()}")
         secret = setup_2fa(session, email, access_token=access_token)
         db.update_account_totp_secret(
             account_id,
             {"ok": True, "status": "success", "totp_secret": secret, "message": "2FA 设置完成"},
         )
-        _append_log(email, f"[2FA] 完成：secret={secret[:4]}...{secret[-4:]}")
-        logger.info("[2FA] 完成：email=%s secret=%s...%s", email, secret[:4], secret[-4:])
+        _append_log(email, "[2FA] Hoàn tất：khóa xác thực đã được lưu")
+        logger.info("[2FA] Hoàn tất：email=%s secret_saved=True", email)
         return {"ok": True, "status": "success", "totp_secret": secret, "message": "2FA 设置完成"}
     except Exception as exc:
         result = {"ok": False, "status": "failed", "error": f"{type(exc).__name__}: {str(exc)[:500]}"}
         try:
             db.update_account_totp_secret(account_id, result)
         except Exception:
-            logger.exception("[2FA] 写回失败状态失败: account_id=%s", account_id)
+            logger.exception("[2FA] Ghi trạng thái thất bại không thành công: account_id=%s", account_id)
         try:
-            _append_log(email, f"[2FA] 失败：{result['error']}")
+            _append_log(email, f"[2FA] Thất bại: {result['error']}")
         except Exception:  # noqa: BLE001, S110
             pass
-        logger.exception("[2FA] 后台异常: %s", email)
+        logger.exception("[2FA] Ngoại lệ chạy nền: %s", email)
         return result
     finally:
         if rotating_proxy is not None:
@@ -211,7 +211,7 @@ def enqueue_account_totp_setup(
         _QUEUE_SLOTS.release()
         return {"accepted": False, "busy": True, "error": "该账号正在设置 2FA"}
 
-    _append_log(email, f"[2FA] 已入队 account_id={account_id} trigger={trigger}", clear=True)
+    _append_log(email, f"[2FA] Đã đưa vào hàng đợi account_id={account_id} trigger={trigger}", clear=True)
     try:
         _prepare_proxy_inventory()
         future = _EXECUTOR.submit(

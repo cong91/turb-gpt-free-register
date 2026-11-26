@@ -5,6 +5,7 @@ import socket
 import sqlite3
 import tempfile
 import unittest
+import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -111,6 +112,12 @@ class TwofaCodexSharedWiringTests(unittest.TestCase):
         self.stack.enter_context(
             patch.object(self.db, "get_account_by_email", side_effect=lambda _email: dict(self.account))
         )
+        self.rotation_generation = "codex-wiring-generation"
+        self.rotation_owner_id = "codex-wiring-owner"
+        self.stack.enter_context(patch.object(self.db, "claim_twofa_change", return_value={
+            "account_id": 7, "created": False, "generation": self.rotation_generation,
+            "access_token": self.account["access_token"],
+        }))
         self.stack.enter_context(patch.object(self.db, "update_account_access_token", return_value=True))
         self.persist_twofa = self.stack.enter_context(
             patch.object(self.db, "update_account_2fa", side_effect=self._persist_twofa if persist else None,
@@ -124,6 +131,11 @@ class TwofaCodexSharedWiringTests(unittest.TestCase):
             patch.object(self.change, "open_browser_profile", return_value=self.profile)
         )
         self.stack.enter_context(patch.object(self.change, "preferred_account_proxy", side_effect=self._proxy_context))
+        self.stack.enter_context(patch(
+            "core.account_security._read_chatgpt_session_once",
+            return_value={"accessToken": "fake-access-token", "user": {"email": self.email}},
+        ))
+        self.driver.current_url = "https://chatgpt.com/"
         self.disable = self.stack.enter_context(
             patch("core.account_security.deactivate_2fa_in_page", side_effect=lambda *_a, **_k: self.events.append("disable"))
         )
@@ -140,18 +152,45 @@ class TwofaCodexSharedWiringTests(unittest.TestCase):
             patch.object(self.db, "read_codex_credential", return_value=('{"access_token": "fake-codex-token"}', {}))
         )
         self.oauth = self.stack.enter_context(patch.object(self.codex_oauth, "run_codex_oauth", side_effect=oauth))
+        self.cleanup = self.stack.enter_context(patch(
+            "core.browser_twofa_change.twofa_change_cleanup.run_cleanup",
+            return_value={
+                "status": "complete", "passkeys_removed": True, "logout_all_confirmed": True,
+                "removed_count": 0, "error": None, "retryable": False,
+            },
+        ))
         return self.change.run_twofa_change(self.item, login_codex_after_change=True)
+
+    def _assert_persist_claim(self):
+        owner = self.persist_twofa.call_args.kwargs["claim_owner_id"]
+        self.assertIsInstance(owner, str)
+        self.assertEqual(uuid.UUID(owner).hex, owner)
+        self.persist_twofa.assert_called_once_with(
+            7, status="active", totp_secret=self.new_totp, error=None,
+            registration_password=self.password,
+            rotation_owner_id=self.persist_twofa.call_args.kwargs["rotation_owner_id"],
+            expected_email=self.email,
+            expected_totp_secret=self.old_totp,
+            expected_generation=self.rotation_generation,
+            claim_owner_id=owner,
+            access_token="fake-access-token",
+            security_cleanup={
+                "status": "pending", "passkeys_removed": False,
+                "logout_all_confirmed": False, "removed_count": 0,
+                "access_token_saved": True,
+            },
+        )
+        return owner
 
     def _assert_change_dispatch(self, result):
         self.assertTrue(result["ok"])
         self.assertTrue(result["persisted"])
         self.assertEqual(self.account["totp_secret"], self.new_totp)
-        self.persist_twofa.assert_called_once_with(
-            7, status="active", totp_secret=self.new_totp, error=None,
-            registration_password=self.password,
-        )
+        self.assertEqual(self.cleanup.call_args.kwargs["claim_owner_id"], self._assert_persist_claim())
         self.disable.assert_called_once_with(self.driver, access_token="fake-access-token")
-        self.enroll.assert_called_once_with(self.driver, self.email, access_token="fake-access-token")
+        self.enroll.assert_called_once_with(
+            self.driver, self.email, access_token="fake-access-token", retry_enroll=False,
+        )
         self.open_profile.assert_called_once_with(proxy=self.proxy)
         self.verify.assert_called_with(self.driver, self.email)
         self.assertLess(self.events.index("verify"), self.events.index(("oauth", self.new_totp)))
@@ -225,16 +264,14 @@ class TwofaCodexSharedWiringTests(unittest.TestCase):
 
     def test_unpersisted_2fa_never_enters_shared_oauth(self):
         result = self._run_change({"status": "success", "ok": True}, persist=False)
-        self.assertTrue(result["ok"])
+        self.assertFalse(result["ok"])
         self.assertFalse(result["persisted"])
         self.assertFalse(result["retryable"])
         self.assertEqual(self.account["totp_secret"], self.old_totp)
         self.assertEqual(result["codex"]["status"], "skipped")
         self.assertFalse(result["codex"]["ok"])
-        self.persist_twofa.assert_called_once_with(
-            7, status="active", totp_secret=self.new_totp, error=None,
-            registration_password=self.password,
-        )
+        self._assert_persist_claim()
+        self.cleanup.assert_not_called()
         self.disable.assert_called_once()
         self.enroll.assert_called_once()
         self.verify.assert_not_called()

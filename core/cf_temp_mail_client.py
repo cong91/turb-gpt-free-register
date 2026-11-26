@@ -293,7 +293,7 @@ def create_address(domain: str | None = None) -> CFTempMailAccount:
         domain=domain_part,
         created_at=time.time(),
     )
-    logger.info("[Cloudflare] 已创建临时邮箱: %s (domain=%s)", address, domain_part)
+    logger.info("[Cloudflare] Đã tạo hộp thư tạm thời: %s (domain=%s)", address, domain_part)
     return account
 
 
@@ -311,7 +311,7 @@ def get_account_context(email: str) -> CFTempMailAccount | None:
 def release_account(email: str, status: str = "available", note: str | None = None) -> None:
     _CONTEXT_CACHE.pop(_cache_key(email), None)
     logger.info(
-        "[Cloudflare] 已释放临时邮箱: %s（status=%s, note=%s）",
+        "[Cloudflare] Đã giải phóng hộp thư tạm thời: %s（status=%s, note=%s）",
         email,
         status,
         note or "",
@@ -555,7 +555,7 @@ def get_message_detail(jwt: str, message_id: str) -> dict:
             last_error = exc
             continue
     if last_error:
-        logger.debug("[Cloudflare] 邮件详情获取失败 id=%s: %s", message_id, last_error)
+        logger.debug("[Cloudflare] Không thể lấy chi tiết thư id=%s: %s", message_id, last_error)
     return {}
 
 
@@ -590,19 +590,19 @@ def fetch_latest_otp(
     last_error = "收件箱为空或尚未出现新的 OpenAI 验证码"
     target_lower = target.lower()
 
-    logger.info("[Cloudflare] 开始轮询邮箱 %s，最长 %ss", target, wait_seconds)
+    logger.info("[Cloudflare] Bắt đầu kiểm tra định kỳ hộp thư %s， tối đa %ss", target, wait_seconds)
 
     while time.monotonic() < deadline:
         try:
             messages = list_messages(account.jwt)
         except CFTempMailError as exc:
             last_error = str(exc)
-            logger.warning("[Cloudflare] 拉取邮件失败: %s", exc)
+            logger.warning("[Cloudflare] Không thể lấy thư: %s", exc)
             time.sleep(interval)
             continue
 
         if messages:
-            logger.debug("[Cloudflare] 本轮收件 %s 封", len(messages))
+            logger.debug("[Cloudflare] Lượt này nhận được %s thư", len(messages))
 
         for item in messages:
             addresses = _message_addresses(item)
@@ -624,7 +624,7 @@ def fetch_latest_otp(
             otp_item = otp_probe
             if not looks_like_openai_email(otp_item):
                 logger.debug(
-                    "[Cloudflare] 跳过非 OpenAI 邮件 id=%s from=%s subject=%s",
+                    "[Cloudflare] Bỏ qua thư không đến từ OpenAI  id=%s from=%s subject=%s",
                     msg_id,
                     str(otp_item.get("from") or "")[:80],
                     str(otp_item.get("subject") or "")[:80],
@@ -634,7 +634,7 @@ def fetch_latest_otp(
             ts = _message_timestamp(detail)
             if ts is not None and ts < after:
                 logger.info(
-                    "[Cloudflare] 跳过过旧邮件 id=%s ts=%s after=%s subject=%s",
+                    "[Cloudflare] Bỏ qua thư quá cũ id=%s ts=%s after=%s subject=%s",
                     msg_id,
                     int(ts),
                     int(after),
@@ -645,7 +645,7 @@ def fetch_latest_otp(
             otp = extract_otp(otp_item)
             if not otp:
                 logger.info(
-                    "[Cloudflare] OpenAI 邮件未能抽取 6 位码 id=%s subject=%s",
+                    "[Cloudflare] OpenAI có thư nhưng không trích xuất được mã 6 chữ số id=%s subject=%s",
                     msg_id,
                     str(otp_item.get("subject") or "")[:80],
                 )
@@ -657,9 +657,9 @@ def fetch_latest_otp(
                 effective_ts == best_timestamp and message_key != best_message_key and best_otp != otp
             ):
                 if best_otp and best_otp != otp:
-                    logger.info("[Cloudflare] 发现更晚 OTP=%s，替换 %s", otp, best_otp)
+                    logger.info("[Cloudflare] Tìm thấy mã xác minh mới hơn，thay thế mã ứng viên trước đó")
                 elif not best_otp:
-                    logger.info("[Cloudflare] 锁定 OTP 候选 %s，等待 settle=%ss", otp, settle)
+                    logger.info("[Cloudflare] Đã chọn mã xác minh，chờ settle=%ss", settle)
                 best_otp = otp
                 best_timestamp = effective_ts
                 best_message_key = message_key
@@ -670,20 +670,19 @@ def fetch_latest_otp(
 
         now = time.monotonic()
         if best_otp and settle_until is not None and now >= settle_until:
-            logger.info("[Cloudflare] settle 完成，返回 OTP=%s", best_otp)
+            logger.info("[Cloudflare] Đã hoàn tất settle，trả về mã xác minh")
             return best_otp
 
         remaining = max(0, int(deadline - now))
         if best_otp and settle_until is not None:
             logger.info(
-                "[Cloudflare] 已有候选 OTP=%s，settle 剩余 ~%ss，总剩余 %ss",
-                best_otp,
+                "[Cloudflare] Đã có mã xác minh ứng viên，settle còn ~%ss， tổng thời gian còn lại %ss",
                 max(0, int(settle_until - now)),
                 remaining,
             )
         else:
             logger.info(
-                "[Cloudflare] 暂未匹配到可用 OTP，%ss 后重试（剩余 %ss；本轮邮件数=%s）",
+                "[Cloudflare] Chưa khớp được OTP，%ss nữa sẽ thử lại（còn %ss； số thư trong lượt này=%s）",
                 interval,
                 remaining,
                 len(messages),
@@ -693,7 +692,7 @@ def fetch_latest_otp(
         time.sleep(min(interval, max(1, remaining)))
 
     if best_otp:
-        logger.warning("[Cloudflare] 总超时但已有候选，返回 OTP=%s", best_otp)
+        logger.warning("[Cloudflare] Đã hết thời gian chờ nhưng đã có mã xác minh ứng viên，trả về mã này")
         return best_otp
 
     raise CFTempMailError(f"等待 Cloudflare 验证码超时: {target}; {last_error}")

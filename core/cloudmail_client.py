@@ -109,7 +109,7 @@ def gen_token(email: str | None = None, password: str | None = None, path: str |
         if resp.status_code < 400 and code in (200, "200", None):
             try:
                 token = _extract_token(payload)
-                logger.info("[CloudMail] 生成 token 成功：path=%s", token_path)
+                logger.info("[CloudMail] Tạo token thành công：path=%s", token_path)
                 return token
             except CloudMailError as exc:
                 last_error = str(exc)
@@ -234,7 +234,7 @@ def _login_token() -> str:
         raise CloudMailError("CloudMail 管理员邮箱或密码为空，无法登录获取域名列表")
     payload = _request_raw("POST", "/api/login", body={"email": email, "password": password})
     token = _extract_token(payload)
-    logger.info("[CloudMail] 管理员登录成功，可用于获取隐藏域名列表")
+    logger.info("[CloudMail] Quản trị viên đăng nhập thành công， có thể lấy danh sách tên miền ẩn")
     return token
 
 
@@ -260,7 +260,7 @@ def fetch_domains(force: bool = False) -> list[str]:
             domains = _extract_domains(payload)
             if domains:
                 _DOMAIN_CACHE = (now, domains)
-                logger.info("[CloudMail] 已从平台获取可用域名：%s", ",".join(domains))
+                logger.info("[CloudMail] Đã lấy danh sách tên miền khả dụng từ nền tảng：%s", ",".join(domains))
                 return list(domains)
             errors.append(f"{path}: 响应中没有 domainList")
         except Exception as exc:  # noqa: BLE001
@@ -292,9 +292,9 @@ def pick_account() -> CloudMailAccount:
     domain = email.rsplit("@", 1)[1]
     if bool(getattr(_email_cfg, "CLOUDMAIL_AUTO_ADD_USER", True)):
         _add_user(email)
-        logger.info("[CloudMail] 已添加随机邮箱用户: %s", email)
+        logger.info("[CloudMail] Đã thêm người dùng có địa chỉ email ngẫu nhiên: %s", email)
     else:
-        logger.info("[CloudMail] 已生成随机邮箱: %s（未调用 addUser）", email)
+        logger.info("[CloudMail] Đã tạo địa chỉ email ngẫu nhiên: %s（không gọi addUser）", email)
     account = CloudMailAccount(email=email, domain=domain)
     _CONTEXT_CACHE[_cache_key(email)] = account
     return account
@@ -310,7 +310,7 @@ def get_account_context(email: str) -> CloudMailAccount | None:
 
 def release_account(email: str, status: str = "available", note: str | None = None) -> None:
     _CONTEXT_CACHE.pop(_cache_key(email), None)
-    logger.info("[CloudMail] 已释放邮箱上下文: %s（status=%s, note=%s）", email, status, note or "")
+    logger.info("[CloudMail] Đã giải phóng ngữ cảnh hộp thư: %s（status=%s, note=%s）", email, status, note or "")
 
 
 def _parse_time(raw) -> float | None:
@@ -363,7 +363,7 @@ def fetch_latest_otp(
     settle_until: float | None = None
     last_error = "收件箱为空或尚未出现新的 OpenAI 验证码"
 
-    logger.info("[CloudMail] 开始轮询邮箱 %s，最长 %ss", target, wait_seconds)
+    logger.info("[CloudMail] Bắt đầu kiểm tra định kỳ hộp thư %s， tối đa %ss", target, wait_seconds)
     while time.monotonic() <= deadline:
         try:
             mails = _request(
@@ -396,7 +396,7 @@ def fetch_latest_otp(
                     best_otp = otp
                     best_timestamp = candidate_time
                     settle_until = time.monotonic() + settle
-                    logger.info("[CloudMail] 锁定 OTP 候选，等待 %ss 确认", settle)
+                    logger.info("[CloudMail] Đã chọn OTP ứng viên， chờ %ss để xác nhận", settle)
 
             now = time.monotonic()
             if best_otp and settle_until is not None and now >= settle_until:

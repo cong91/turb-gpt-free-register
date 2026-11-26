@@ -252,7 +252,7 @@ def _terminate_process(process: subprocess.Popen) -> None:
         except subprocess.TimeoutExpired:
             process.kill()
     except Exception as exc:  # noqa: BLE001 - 清理路径吞掉一切非致命异常
-        logger.warning("wireproxy 进程终止异常: %s", exc)
+        logger.warning("wireproxy lỗi khi kết thúc tiến trình: %s", exc)
 
 
 def _is_process_alive(pid: int) -> bool:
@@ -299,7 +299,7 @@ def _terminate_process_by_pid(pid: object) -> None:
         else:
             os.kill(process_id, signal.SIGTERM)
     except (OSError, ValueError) as exc:
-        logger.debug("清理过期 wireproxy 进程失败: pid=%s error=%s", process_id, exc)
+        logger.debug("Không thể dọn dẹp tiến trình wireproxy đã hết hạn: pid=%s error=%s", process_id, exc)
 
 
 class WireGuardProxyPool:
@@ -426,7 +426,7 @@ class WireGuardProxyPool:
                 f"WireGuard 配置目录无可用 .conf 文件: {self._configs_dir}{suffix}"
             )
         logger.info(
-            "WireGuard 代理已启动: source=%s port=%d pid=%s tunnel_ip=%s",
+            "WireGuard proxy đã khởi động: source=%s port=%d pid=%s tunnel_ip=%s",
             proxy.source_label,
             proxy.port,
             proxy.pid,
@@ -505,7 +505,7 @@ class WireGuardProxyPool:
             raise
 
         logger.info(
-            "WireGuard 动态代理已启动: source=%s port=%d pid=%s tunnel_ip=%s",
+            "WireGuard proxy động đã khởi động: source=%s port=%d pid=%s tunnel_ip=%s",
             source_label,
             proxy.port,
             proxy.pid,
@@ -598,7 +598,7 @@ class WireGuardProxyPool:
             )
         proxy.profile_id = value
         logger.info(
-            "NordVPN WireGuard lease 已绑定 browser profile/session: profile=%s source=%s port=%s",
+            "NordVPN WireGuard lease đã liên kết với browser profile/session: profile=%s source=%s port=%s",
             value,
             proxy.source_label,
             proxy.port,
@@ -617,7 +617,7 @@ class WireGuardProxyPool:
             # its WireGuard handshake or route is unusable. Fail here so the
             # caller can discard this server and try another candidate.
             logger.warning(
-                "WireGuard 代理不可用，丢弃隧道: port=%d error=%s",
+                "WireGuard proxy không khả dụng， loại bỏ đường hầm: port=%d error=%s",
                 proxy.port,
                 str(exc)[:150],
             )
@@ -698,7 +698,7 @@ class WireGuardProxyPool:
             if proxy.tunnel_egress_ip:
                 self._active_egress_ips.discard(proxy.tunnel_egress_ip)
         self._lease_store.release(proxy.lease_id)
-        logger.debug("WireGuard 代理已释放: port=%d", proxy.port)
+        logger.debug("WireGuard proxy đã được giải phóng: port=%d", proxy.port)
 
     def release_all(self) -> None:
         """停止全部活跃 wireproxy 实例（进程退出/关停时调用）。"""
@@ -850,7 +850,7 @@ def proxy_for_registration(
             break
         except WireGuardProxyError as exc:
             last_error = exc
-            logger.warning("NordVPN 隧道候选不可用，准备重试: %s", str(exc)[:180])
+            logger.warning("NordVPN đường hầm ứng viên không khả dụng， chuẩn bị thử lại: %s", str(exc)[:180])
     if proxy is None:
         raise WireGuardProxyError(
             f"连续 3 次无法建立独立 NordVPN 隧道: {last_error}"

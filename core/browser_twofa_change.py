@@ -1,19 +1,28 @@
 """Browser lifecycle for replacing an existing ChatGPT TOTP factor."""
 from __future__ import annotations
 
+import base64
+import binascii
 import logging
 import re
+import threading
+import uuid
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 
-from core import db, twofa_change_post_auth
+from core import browser_twofa_security_cleanup as security_cleanup
+from core import db, twofa_change_cleanup, twofa_change_post_auth
 from core.account_network import preferred_account_proxy
+from core.twofa_diagnostics import safe_twofa_diagnostic_code
 from core.account_security import (
     TwofaChangeInput,
     change_twofa_in_browser,
 )
-from core.browser_profile import configured_browser_profile_provider, open_browser_profile
+from core.browser_profile import (
+    configured_browser_profile_provider,
+    open_browser_profile,
+)
 from core.rotating_proxy_runtime import (
     TWOFA_CHANGE_PROXY_SCOPE,
     prepare_rotating_proxy_lanes,
@@ -21,10 +30,11 @@ from core.rotating_proxy_runtime import (
 
 logger = logging.getLogger(__name__)
 
-# A browser/session failure must get a fresh login attempt before the account
-# is left in the failed state.  Keep the bound small because every attempt can
-# consume a mailbox OTP and proxy capacity.
+# Recoverable browser/session failures may get a fresh profile. Keep the
+# bound small because each attempt can consume a mailbox OTP and proxy capacity.
 _TWOFA_CHANGE_BROWSER_RESTART_ATTEMPTS = 3
+_TWOFA_CHANGE_LOCKS_GUARD = threading.Lock()
+_TWOFA_CHANGE_ACTIVE: set[str] = set()
 
 
 def _notify_progress(
@@ -36,22 +46,54 @@ def _notify_progress(
         return
     try:
         callback(index, dict(update))
-    except Exception:
-        logger.debug("2FA progress callback failed", exc_info=True)
+    except Exception:  # noqa: BLE001 - progress callbacks must not alter account state.
+        logger.debug("Gọi hàm cập nhật tiến độ 2FA thất bại")
 
 
 def _redacted_error(message: object, item: TwofaChangeInput, *extra_secrets: str) -> str:
-    output = str(message or "")[:400]
-    for secret in (item.password, item.current_totp_secret, *extra_secrets):
-        if secret:
-            output = output.replace(secret, "[redacted]")
-    return re.sub(r"\b\d{6,8}\b", "[redacted-code]", output)
+    output = str(message or "")
+    for secret in sorted((value for value in (item.password, item.current_totp_secret, *extra_secrets) if value),
+                         key=len, reverse=True):
+        output = output.replace(secret, "[redacted]")
+    return re.sub(r"\b\d{6,8}\b", "[redacted-code]", output)[:400]
+
+
+def _normalized_totp_secret(value: object) -> str:
+    """Normalize presentation-only separators and Base32 padding before comparing seeds."""
+    compact = re.sub(r"[\s-]+", "", str(value or "")).strip().upper()
+    if not compact:
+        return ""
+    padded = compact + "=" * (-len(compact) % 8)
+    try:
+        return base64.b32encode(base64.b32decode(padded, casefold=True)).decode("ascii").rstrip("=")
+    except (binascii.Error, ValueError):
+        return compact
+
+
+def _log_terminal_result(result: object) -> None:
+    if not isinstance(result, dict):
+        logger.error("[2FA] Kết quả cuối không hợp lệ")
+        return
+    cleanup = result.get("security_cleanup")
+    cleanup_status = cleanup.get("status") if isinstance(cleanup, dict) else "none"
+    logger.info(
+        "[2FA] Kết quả cuối: account_id=%s status=%s diagnostic=%s remote_disabled=%s "
+        "persisted=%s cleanup_status=%s rotation_skipped=%s",
+        result.get("account_id") if type(result.get("account_id")) is int else "unknown",
+        "success" if result.get("ok") is True else "failed",
+        safe_twofa_diagnostic_code(result.get("diagnostic_code")) or "unknown",
+        result.get("remote_disabled") is True,
+        result.get("persisted") is True,
+        cleanup_status if isinstance(cleanup_status, str) else "unknown",
+        result.get("rotation_skipped") is True,
+    )
 
 
 def _record_remote_disable_failure(
     account_id: int,
     item: TwofaChangeInput,
     result: dict[str, object],
+    *, owner_id: str, expected_totp_secret: str, expected_generation: str,
 ) -> dict[str, object]:
     """Clear the local factor after a remote disable cannot be completed."""
     result["persisted"] = False
@@ -62,6 +104,9 @@ def _record_remote_disable_failure(
             status="failed",
             totp_secret=None,
             error=f"remote 2FA disabled; replacement failed: {error}",
+            activation_not_submitted=True, rotation_owner_id=owner_id,
+            expected_email=item.email, expected_totp_secret=expected_totp_secret,
+            expected_generation=expected_generation, registration_password=item.password,
         )
     except Exception as exc:  # noqa: BLE001 - preserve the remote failure result.
         result["warning"] = _redacted_error(exc, item)
@@ -73,35 +118,13 @@ def _record_remote_disable_failure(
     return result
 
 
-def _record_local_failure(
-    account_id: int,
-    item: TwofaChangeInput,
-    result: dict[str, object],
-) -> dict[str, object]:
-    """Keep a newly captured account visible without retaining an unusable secret."""
-    result["persisted"] = False
-    error = _redacted_error(result.get("error"), item, str(result.get("new_totp_secret") or ""))
-    try:
-        persisted = db.update_account_2fa(
-            account_id,
-            status="failed",
-            totp_secret=None,
-            error=error or "2FA change failed",
-        )
-    except Exception as exc:  # noqa: BLE001 - preserve the workflow result.
-        result["warning"] = _redacted_error(exc, item)
-        return result
-    if not persisted:
-        result["warning"] = "local 2FA failure state was not updated"
-    return result
-
-
 def _should_resume_after_remote_disable(account: dict) -> bool:
     """Identify a failed replacement whose old remote factor is already off."""
     error = str(account.get("twofa_error") or "").strip().casefold()
     return (
         str(account.get("twofa_status") or "").strip().casefold() == "failed"
         and not str(account.get("totp_secret") or "").strip()
+        and account.get("twofa_activation_not_submitted") is True
         and error.startswith("remote 2fa disabled; replacement failed:")
     )
 
@@ -113,6 +136,45 @@ def run_twofa_change(
     progress_callback: Callable[[int, dict[str, object]], None] | None = None,
     progress_index: int | None = None,
     login_codex_after_change: bool = False,
+    cleanup_only: bool = False,
+) -> dict[str, object]:
+    """Run one account's 2FA change without overlapping another call for it."""
+    key = str(item.email or "").strip().casefold()
+    with _TWOFA_CHANGE_LOCKS_GUARD:
+        if key in _TWOFA_CHANGE_ACTIVE:
+            return {
+                "ok": False,
+                "persisted": False,
+                "email": item.email,
+                "busy": True,
+                "retryable": True,
+                "error": "Tài khoản này đang thay đổi 2FA; vui lòng thử lại sau.",
+            }
+        _TWOFA_CHANGE_ACTIVE.add(key)
+    try:
+        result = _run_twofa_change(
+            item,
+            proxy_lane_id=proxy_lane_id,
+            progress_callback=progress_callback,
+            progress_index=progress_index,
+            login_codex_after_change=login_codex_after_change,
+            cleanup_only=cleanup_only,
+        )
+        _log_terminal_result(result)
+        return result
+    finally:
+        with _TWOFA_CHANGE_LOCKS_GUARD:
+            _TWOFA_CHANGE_ACTIVE.discard(key)
+
+
+def _run_twofa_change(
+    item: TwofaChangeInput,
+    *,
+    proxy_lane_id: int | None = None,
+    progress_callback: Callable[[int, dict[str, object]], None] | None = None,
+    progress_index: int | None = None,
+    login_codex_after_change: bool = False,
+    cleanup_only: bool = False,
 ) -> dict[str, object]:
     """Replace one account's TOTP and upsert its local persistence row."""
     _notify_progress(
@@ -121,34 +183,113 @@ def run_twofa_change(
         {"status": "running", "detail": "Đang chuẩn bị phiên xử lý"},
     )
     account = db.get_account_by_email(item.email)
-    if account is None:
-        is_new_account = True
-        try:
-            account_id = db.insert_account(
-                email=item.email,
-                access_token="",
-                registration_password=item.password,
-                totp_secret=item.current_totp_secret,
-                twofa_status="pending",
-                twofa_error=None,
-                extra={"registration_password": item.password, "personal_info_change": "twofa"},
-            )
-        except Exception as exc:  # noqa: BLE001 - isolate each account in a batch.
-            return {
-                "ok": False,
-                "persisted": False,
-                "email": item.email,
-                "error": _redacted_error(f"account save failed: {exc}", item),
-            }
-    else:
-        is_new_account = False
-        account_id_value = account.get("id")
-        if account_id_value is None:
-            return {"ok": False, "persisted": False, "email": item.email, "error": "account id missing"}
-        account_id = int(account_id_value)
+    if account is None and cleanup_only:
+        return {
+            "ok": False, "persisted": False, "email": item.email, "retryable": False,
+            "error": "Không tìm thấy trạng thái dọn bảo mật đã lưu; cần đối soát thủ công.",
+        }
+    is_new_account = account is None
+    account_id_value = (account or {}).get("id")
+    if account is not None and account_id_value is None:
+        return {"ok": False, "persisted": False, "email": item.email, "error": "account id missing"}
+    account_id = int(account_id_value) if account_id_value is not None else 0
     stored_access_token = str((account or {}).get("access_token") or "").strip()
+    if account and "twofa_change_in_flight" in account:
+        return {
+            "ok": False, "persisted": False, "email": item.email, "account_id": account_id,
+            "retryable": False,
+            "error": "Trạng thái đổi 2FA trước đó chưa rõ; cần đối soát thủ công.",
+        }
+    cleanup_stage = twofa_change_cleanup.resume_stage(account)
+    if cleanup_stage and twofa_change_cleanup.cleanup_requires_reconciliation(cleanup_stage):
+        return twofa_change_cleanup.blocked_result(
+            item.email, account_id,
+            "Bước bảo mật trước đó chưa rõ kết quả; cần đối soát thủ công trước khi tiếp tục.",
+            stage=cleanup_stage,
+        )
+    saved_secret = str((account or {}).get("totp_secret") or "").strip()
+    if cleanup_stage and (
+        not saved_secret or str((account or {}).get("twofa_status") or "").strip().casefold() != "active"
+    ):
+        return twofa_change_cleanup.blocked_result(
+            item.email, account_id,
+            "Không tìm thấy 2FA mới đã lưu; cần đối soát thủ công trước khi tiếp tục.",
+            stage=cleanup_stage, totp_saved=False,
+        )
+    if cleanup_stage:
+        return twofa_change_cleanup.resume_cleanup(
+            account_id=account_id,
+            item=item,
+            totp_secret=saved_secret,
+            access_token=stored_access_token,
+            stage=cleanup_stage,
+            claim_owner_id=uuid.uuid4().hex, generation=str(account.get("twofa_generation") or ""),
+            previous=account.get("twofa_security_cleanup") or {},
+            proxy_lane_id=proxy_lane_id,
+            progress_callback=progress_callback,
+            progress_index=progress_index,
+            preferred_proxy=preferred_account_proxy,
+            configured_provider=configured_browser_profile_provider,
+            open_profile=open_browser_profile,
+            cleanup_runner=security_cleanup.run_twofa_security_cleanup,
+        )
+
+    if cleanup_only:
+        cleanup = (account or {}).get("twofa_security_cleanup")
+        if (
+            isinstance(cleanup, dict)
+            and cleanup.get("status") == "complete"
+            and cleanup.get("passkeys_removed") is True
+            and cleanup.get("logout_all_confirmed") is True
+            and cleanup.get("access_token_saved") is True
+            and saved_secret
+            and str((account or {}).get("twofa_status") or "").strip().casefold() == "active"
+        ):
+            return {
+                "ok": True, "persisted": True, "email": item.email, "account_id": account_id,
+                "twofa_updated": True, "rotation_skipped": True,
+                "security_cleanup_required": True, "access_token_saved": True,
+                "security_cleanup": {
+                    "status": "complete", "passkeys_removed": True, "logout_all_confirmed": True,
+                    "removed_count": cleanup.get("removed_count", 0), "error": None, "retryable": False,
+                },
+            }
+        return twofa_change_cleanup.blocked_result(
+            item.email, account_id,
+            "Không tìm thấy trạng thái dọn bảo mật hoàn chỉnh; cần đối soát thủ công.",
+        )
+
     resume_after_remote_disable = bool(account and _should_resume_after_remote_disable(account))
+    if account and str(account.get("twofa_error") or "").strip().casefold().startswith(
+        "remote 2fa disabled; replacement failed:"
+    ) and not resume_after_remote_disable:
+        return {
+            "ok": False, "persisted": False, "email": item.email, "account_id": account_id,
+            "retryable": False, "error": "Trạng thái kích hoạt 2FA chưa rõ; cần đối soát thủ công.",
+        }
+    rotation_owner = uuid.uuid4().hex
+    snapshot_secret = str((account or {}).get("totp_secret") or "").strip() if account else str(item.current_totp_secret or "").strip()
+    comparison_secret = snapshot_secret or str(item.current_totp_secret or "").strip()
+    if account and not resume_after_remote_disable and snapshot_secret and _normalized_totp_secret(snapshot_secret) != _normalized_totp_secret(item.current_totp_secret):
+        return {"ok": False, "persisted": False, "email": item.email, "account_id": account_id,
+                "retryable": False, "error": "Mã 2FA đã lưu không khớp yêu cầu; cần kiểm tra lại."}
+    try:
+        claim = db.claim_twofa_change(
+            email=item.email, owner_id=rotation_owner, expected_account_id=account_id if account else None,
+            expected_totp_secret=snapshot_secret, expected_generation=(account or {}).get("twofa_generation"),
+            registration_password=item.password, resume_after_remote_disable=resume_after_remote_disable,
+        )
+    except Exception:  # noqa: BLE001 - never start without a durable claim.
+        claim = None
+    if not claim:
+        return {"ok": False, "persisted": False, "email": item.email, "account_id": account_id or None,
+                "retryable": False, "error": "Trạng thái tài khoản đã thay đổi; cần kiểm tra trước khi đổi 2FA."}
+    account_id = int(claim["account_id"])
+    is_new_account = bool(claim["created"])
+    rotation_generation = str(claim["generation"])
+    stored_access_token = str(claim.get("access_token") or "").strip()
     remote_disabled_seen = resume_after_remote_disable
+    remote_started = False
 
     profile = None
     attempt_network: ExitStack | None = None
@@ -176,7 +317,7 @@ def run_twofa_change(
                     raise RuntimeError(
                         "Skyvern không hỗ trợ route proxy hiện tại; chưa bắt đầu đổi 2FA. Hãy chọn route direct rõ ràng hoặc provider hỗ trợ proxy."
                     )
-                logger.info("[2FA] network=%s lane=%s", network_mode, proxy_lane_id or "thread")
+                logger.info("[2FA] chế độ mạng=%s, luồng=%s", network_mode, proxy_lane_id or "mặc định")
                 profile = (
                     open_browser_profile(proxy=active_proxy)
                     if active_proxy is not None
@@ -199,6 +340,7 @@ def run_twofa_change(
                 }
                 if resume_after_remote_disable:
                     change_kwargs["resume_after_remote_disable"] = True
+                remote_started = True
                 result = change_twofa_in_browser(profile.driver, item, **change_kwargs)
                 last_error = str(result.get("error") or "")
                 last_access_token = str(result.get("access_token") or "").strip() or last_access_token
@@ -212,40 +354,33 @@ def run_twofa_change(
                     "error": last_error,
                 }
             finally:
-                if not bool(result.get("ok")):
+                if result is None or not bool(result.get("ok")):
                     # Failed attempts tear down immediately; a successful attempt
                     # keeps the browser and proxy lease open for the plan check.
                     if profile is not None:
                         try:
                             profile.close()
                         except Exception:  # noqa: BLE001 - cleanup must not mask result.
-                            logger.debug("Browser driver cleanup failed")
+                            logger.debug("Dọn dẹp trình điều khiển trình duyệt thất bại")
                         try:
                             profile.cleanup()
                         except Exception:  # noqa: BLE001 - cleanup must not mask result.
-                            logger.debug("Browser profile cleanup failed")
+                            logger.debug("Dọn dẹp hồ sơ trình duyệt thất bại")
                     profile = None
                     try:
                         if attempt_network is not None:
                             attempt_network.close()
-                    except Exception:
-                        logger.debug("2FA proxy lease cleanup failed", exc_info=True)
+                    except Exception:  # noqa: BLE001 - proxy release must not mask the account result.
+                        logger.debug("Giải phóng lượt thuê proxy 2FA thất bại")
                     attempt_network = None
 
-            if result.get("ok"):
+            if remote_started or result.get("ok") or result.get("retryable") is False:
                 break
-            if result.get("remote_disabled"):
-                # The first pass may have disabled the old factor before
-                # enrollment failed. Continue with a fresh session, but only
-                # retry setup so the next pass does not look up a factor that
-                # is already gone.
-                resume_after_remote_disable = True
             if browser_attempt < _TWOFA_CHANGE_BROWSER_RESTART_ATTEMPTS:
                 logger.warning(
-                    "[2FA] browser login/change failed; restarting profile (%s/%s): %s",
+                    "[2FA] Đăng nhập hoặc thay đổi 2FA thất bại; khởi động lại hồ sơ (%s/%s)",
                     browser_attempt + 1,
                     _TWOFA_CHANGE_BROWSER_RESTART_ATTEMPTS,
-                    last_error[:240],
                 )
         if result is None:
             result = {
@@ -257,33 +392,53 @@ def run_twofa_change(
         if last_access_token and not result.get("access_token"):
             result["access_token"] = last_access_token
         access_token = str(result.pop("access_token", "") or "").strip()
-        if access_token:
-            try:
-                token_persisted = db.update_account_access_token(
-                    account_id,
-                    access_token=access_token,
-                )
-            except Exception as exc:  # noqa: BLE001 - keep the MFA result visible.
-                token_persisted = False
-                result["warning"] = _redacted_error(
-                    exc, item, access_token, str(result.get("new_totp_secret") or "")
-                )
-            result["access_token_saved"] = token_persisted
-            if not token_persisted:
-                result["warning"] = result.get("warning") or "access token persistence was not updated"
-                if result.get("ok"):
-                    result["retryable"] = False
-        else:
-            token_persisted = False
+        token_persisted = False
+        result["access_token_saved"] = False
         result["account_id"] = account_id
         result["browser_provider"] = browser_provider
         if not bool(result.get("ok")):
-            if result.get("remote_disabled"):
-                result = _record_remote_disable_failure(account_id, item, result)
-            elif is_new_account:
-                result = _record_local_failure(account_id, item, result)
+            if remote_started:
+                if result.get("remote_disabled") and result.get("activation_not_submitted") is True:
+                    result = _record_remote_disable_failure(
+                        account_id, item, result, owner_id=rotation_owner,
+                        expected_totp_secret=snapshot_secret, expected_generation=rotation_generation,
+                    )
+                elif result.get("remote_disabled") is False and result.get("remote_change_not_started") is True:
+                    token_saved: list[bool] = []
+                    token_args = {
+                        "access_token": access_token, "expected_access_token": stored_access_token,
+                        "expected_token_generation": claim.get("token_generation"), "token_saved": token_saved,
+                    } if access_token else {}
+                    try:
+                        released = db.release_twofa_change(
+                            account_id, owner_id=rotation_owner, expected_email=item.email,
+                            expected_totp_secret=snapshot_secret, expected_generation=rotation_generation,
+                            failure_error=_redacted_error(result.get("error"), item) if is_new_account else None,
+                            **token_args,
+                        )
+                    except Exception:  # noqa: BLE001 - an unconfirmed release must remain blocked.
+                        released = False
+                    result["access_token_saved"] = released and token_saved == [True]
+                    result["persisted"] = False
+                    if not released:
+                        result["retryable"] = False
+                        result["warning"] = "Không thể xác nhận trạng thái đổi 2FA; cần đối soát thủ công."
+                else:
+                    result["persisted"] = False
+                    result["retryable"] = False
+                    result["warning"] = "Trạng thái đổi 2FA chưa rõ; cần đối soát thủ công."
             else:
+                try:
+                    released = db.release_twofa_change(
+                        account_id, owner_id=rotation_owner, expected_email=item.email,
+                        expected_totp_secret=snapshot_secret, expected_generation=rotation_generation,
+                        failure_error=_redacted_error(result.get("error"), item) if is_new_account else None,
+                    )
+                except Exception:  # noqa: BLE001 - ownership stays blocked on failure.
+                    released = False
                 result["persisted"] = False
+                if not released:
+                    result["retryable"] = False
             if login_codex_after_change:
                 twofa_change_post_auth.record_skipped_change(item.email, result)
             return result
@@ -291,8 +446,20 @@ def run_twofa_change(
 
         new_secret = str(result.get("new_totp_secret") or "").strip()
         if not new_secret:
-            result.update({"ok": False, "persisted": False, "error": "new TOTP secret was empty"})
-            return _record_remote_disable_failure(account_id, item, result)
+            result.update({
+                "ok": False, "persisted": False, "twofa_updated": False, "retryable": False,
+                "diagnostic_code": "twofa_setup_failed",
+                "error": "new TOTP secret was empty; manual reconciliation required",
+            })
+            return result
+        if _normalized_totp_secret(new_secret) == _normalized_totp_secret(comparison_secret):
+            result.update({
+                "ok": False, "persisted": False, "twofa_updated": False, "retryable": False,
+                "diagnostic_code": "twofa_secret_unchanged",
+                "error": "The newly enrolled TOTP secret matched the previous secret; manual reconciliation required",
+            })
+            return result
+        cleanup_owner = uuid.uuid4().hex
         try:
             persisted = db.update_account_2fa(
                 account_id,
@@ -300,14 +467,41 @@ def run_twofa_change(
                 totp_secret=new_secret,
                 error=None,
                 registration_password=item.password,
+                rotation_owner_id=rotation_owner, expected_email=item.email,
+                expected_totp_secret=snapshot_secret, expected_generation=rotation_generation,
+                claim_owner_id=cleanup_owner, access_token=access_token,
+                security_cleanup={
+                    "status": "pending", "passkeys_removed": False,
+                    "logout_all_confirmed": False, "removed_count": 0,
+                    "access_token_saved": bool(access_token),
+                },
             )
         except Exception as exc:  # noqa: BLE001 - remote result must remain visible.
             persisted = False
             result["warning"] = _redacted_error(exc, item, new_secret)
         result["persisted"] = persisted
+        token_persisted = bool(persisted and access_token)
+        result["access_token_saved"] = token_persisted
+        result["twofa_updated"] = True
+        result["security_cleanup_required"] = True
         if not persisted:
+            result["ok"] = False
+            result["twofa_updated"] = False
+            result["diagnostic_code"] = "local_totp_persistence_failed"
             result["warning"] = result.get("warning") or "local 2FA persistence was not updated"
             result["retryable"] = False
+            logger.error(
+                "[2FA] Ghi nhận thay đổi cục bộ thất bại: account_id=%s stage=local_persistence code=local_totp_persistence_failed remote_disabled=%s",
+                account_id, result.get("remote_disabled") is True,
+            )
+            if login_codex_after_change:
+                twofa_change_post_auth.record_skipped_change(item.email, result)
+            return result
+
+        logger.info(
+            "[2FA] Đã ghi nhận xoay TOTP mới: account_id=%s stage=rotation_persisted remote_disabled=%s",
+            account_id, result.get("remote_disabled") is True,
+        )
 
         try:
             twofa_change_post_auth.run_twofa_post_auth(
@@ -323,10 +517,46 @@ def run_twofa_change(
                 progress_index=progress_index,
                 result=result,
             )
-        except Exception:
-            logger.error("2FA post-auth follow-up failed")
+        except Exception:  # noqa: BLE001 - cleanup remains mandatory after follow-up errors.
+            logger.error("Tác vụ tiếp theo sau xác thực 2FA thất bại")
             if login_codex_after_change:
                 twofa_change_post_auth.record_failed_codex(item.email, result)
+
+        if not token_persisted:
+            released = twofa_change_cleanup.release_claim(
+                account_id, cleanup_owner, email=item.email, totp_secret=new_secret, generation=rotation_generation,
+            )
+            twofa_change_cleanup.apply_cleanup_result(result, {
+                "status": "failed", "passkeys_removed": False, "logout_all_confirmed": False,
+                "removed_count": 0, "error": "Chưa lưu được access token; hãy thử lại dọn bảo mật.",
+                "diagnostic_code": "access_token_not_saved",
+                "retryable": released,
+            })
+            logger.warning(
+                "[2FA] Dọn bảo mật chưa chạy vì access token chưa được lưu: account_id=%s code=access_token_not_saved",
+                account_id,
+            )
+            return result
+
+        def report_cleanup(detail: str) -> None:
+            _notify_progress(progress_callback, progress_index, {"status": "running", "detail": detail})
+
+        cleanup = twofa_change_cleanup.run_cleanup(
+            profile.driver, account_id=account_id, email=item.email,
+            password=item.password, totp_secret=new_secret,
+            access_token=access_token if token_persisted else stored_access_token, stage="pending",
+            claim_owner_id=cleanup_owner, generation=rotation_generation,
+            cleanup_runner=security_cleanup.run_twofa_security_cleanup,
+            progress=report_cleanup,
+        )
+        twofa_change_cleanup.apply_cleanup_result(result, cleanup)
+        logger.info(
+            "[2FA] Kết quả dọn bảo mật: account_id=%s status=%s passkeys_removed=%s logout_all_confirmed=%s",
+            account_id,
+            cleanup.get("status") if isinstance(cleanup.get("status"), str) else "unknown",
+            cleanup.get("passkeys_removed") is True,
+            cleanup.get("logout_all_confirmed") is True,
+        )
         return result
     except Exception as exc:  # noqa: BLE001 - isolate each account in a batch.
         result = {
@@ -334,26 +564,43 @@ def run_twofa_change(
             "persisted": False,
             "email": item.email,
             "account_id": account_id,
+            "diagnostic_code": "cleanup_failed" if remote_started else "browser_session_missing",
             "error": _redacted_error(exc, item),
         }
-        if is_new_account:
-            return _record_local_failure(account_id, item, result)
+        logger.error(
+            "[2FA] Worker gặp lỗi: account_id=%s stage=%s code=%s exception=%s remote_disabled=%s",
+            account_id, "post_rotation" if remote_started else "browser_start",
+            result["diagnostic_code"], type(exc).__name__, remote_disabled_seen,
+        )
+        if remote_started:
+            result["retryable"] = False
+        else:
+            try:
+                released = db.release_twofa_change(
+                    account_id, owner_id=rotation_owner, expected_email=item.email,
+                    expected_totp_secret=snapshot_secret, expected_generation=rotation_generation,
+                    failure_error=_redacted_error(exc, item) if is_new_account else None,
+                )
+            except Exception:  # noqa: BLE001 - retain an uncertain claim.
+                released = False
+            if not released:
+                result["retryable"] = False
         return result
     finally:
         if profile is not None:
             try:
                 profile.close()
-            except Exception:
-                logger.debug("Browser driver cleanup failed")
+            except Exception:  # noqa: BLE001 - local cleanup must not mask the result.
+                logger.debug("Dọn dẹp trình điều khiển trình duyệt thất bại")
             try:
                 profile.cleanup()
-            except Exception:
-                logger.debug("Browser profile cleanup failed")
+            except Exception:  # noqa: BLE001 - local cleanup must not mask the result.
+                logger.debug("Dọn dẹp hồ sơ trình duyệt thất bại")
         if attempt_network is not None:
             try:
                 attempt_network.close()
-            except Exception:
-                logger.debug("2FA proxy lease cleanup failed", exc_info=True)
+            except Exception:  # noqa: BLE001 - proxy release must not mask the account result.
+                logger.debug("Giải phóng lượt thuê proxy 2FA thất bại")
 
 
 def run_twofa_change_batch(
@@ -362,6 +609,7 @@ def run_twofa_change_batch(
     workers: int = 1,
     progress_callback: Callable[[int, dict[str, object]], None] | None = None,
     login_codex_after_change: bool = False,
+    cleanup_only_indexes: set[int] | None = None,
 ) -> list[dict[str, object]]:
     """Run isolated configured browser sessions concurrently in input order."""
     max_workers = max(1, min(4, int(workers or 1), len(items) or 1))
@@ -384,6 +632,8 @@ def run_twofa_change_batch(
             }
             if login_codex_after_change:
                 kwargs["login_codex_after_change"] = True
+            if cleanup_only_indexes is not None and index in cleanup_only_indexes:
+                kwargs["cleanup_only"] = True
             futures[executor.submit(run_twofa_change, item, **kwargs)] = index
         for future in as_completed(futures):
             index = futures[future]

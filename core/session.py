@@ -339,7 +339,7 @@ class BrowserSession:
     def _observe_cf_cookie_changes(self, url: str) -> None:
         current = self.cf_cookie_snapshot()
         if current != getattr(self, "_cf_cookie_seen", {}):
-            logger.info("[CF] Cookie 状态更新 url=%s keys=%s", url, sorted(current.keys()))
+            logger.info("[CF] Cookie cập nhật trạng thái url=%s keys=%s", url, sorted(current.keys()))
             self._cf_cookie_seen = current
 
     def _enforce_proxy_quality(self) -> None:
@@ -432,13 +432,13 @@ class BrowserSession:
                     with _GEO_CACHE_LOCK:
                         _GEO_CACHE[cache_key] = dict(geo)
                     logger.info(
-                        "[指纹] 出口IP地理信息: ip=%s country=%s city=%s timezone=%s",
+                        "[Dấu vân tay] Thông tin địa lý IP đầu ra: ip=%s country=%s city=%s timezone=%s",
                         geo.get("ip") or "?", geo.get("country") or "?",
                         geo.get("city") or "?", geo.get("timezone") or "?",
                     )
                     return geo
             except Exception as exc:  # noqa: BLE001
-                logger.debug(f"[指纹] 出口 IP 地理检测失败 endpoint={url}: {type(exc).__name__}: {exc}")
+                logger.debug(f"[Dấu vân tay] Phát hiện địa lý IP đầu ra thất bại endpoint={url}: {type(exc).__name__}: {exc}")
                 continue
         with _GEO_CACHE_LOCK:
             _GEO_CACHE[cache_key] = {}
@@ -587,11 +587,11 @@ class BrowserSession:
                 self.client_build_number = seq.group(1)
             if build or seq:
                 logger.info(
-                    "[指纹] 已从 ChatGPT 登录页同步前端版本：build=%s seq=%s",
+                    "[Dấu vân tay] Đã đồng bộ phiên bản frontend từ trang đăng nhập ChatGPT：build=%s seq=%s",
                     self.client_version, self.client_build_number,
                 )
         except Exception as exc:
-            logger.debug("[指纹] 解析 ChatGPT 登录页 build 失败：%s", exc)
+            logger.debug("[Dấu vân tay] Phân tích build của trang đăng nhập ChatGPT thất bại：%s", exc)
 
     def _attach_frontend_api_headers(self, headers: dict) -> dict:
         """前端 API 统一头：BrowserProfile + oai 上下文 + Datadog。"""
@@ -794,7 +794,7 @@ class BrowserSession:
         cool_down = retry_after if retry_after > 0 else (300 if status == 429 else 900)
         self.blocked_until = max(self.blocked_until, time.time() + min(cool_down, 3600))
         self.blocked_reason = f"HTTP {status} from {url}"
-        logger.warning("[熔断] 当前会话收到 HTTP %s，进入冷却 %ss，停止后续请求：%s", status, min(cool_down, 3600), url)
+        logger.warning("[Ngắt mạch] Phiên hiện tại nhận HTTP %s，bắt đầu thời gian chờ %ss，dừng các yêu cầu tiếp theo：%s", status, min(cool_down, 3600), url)
         return resp
 
     def get(self, url: str, headers: dict | None = None, **kwargs):

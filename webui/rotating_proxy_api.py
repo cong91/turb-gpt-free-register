@@ -22,7 +22,7 @@ def register_rotating_proxy_routes(app) -> None:
         try:
             status = get_rotating_proxy_manager().refresh_keys()
         except Exception as exc:
-            logger.exception("刷新 proxy.vn keyxoay 列表失败")
+            logger.exception("Không thể làm mới danh sách proxy.vn keyxoay")
             return jsonify({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 502
         return jsonify({"ok": True, **status})
 

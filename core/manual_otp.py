@@ -71,7 +71,7 @@ def submit_manual_otp(email: str, code: str) -> dict:
     with _lock:
         _codes[key].append(code)
         _event_for(key).set()
-    logger.info("[ManualOTP] 已提交验证码：email=%s code=%s", email, code)
+    logger.info("[ManualOTP] Đã gửi mã xác minh thủ công：email=%s", email)
     return {"ok": True, "email": email, "code": code}
 
 
@@ -101,12 +101,12 @@ def wait_for_manual_otp(email: str, *, timeout: int = 180, job_id: int | None = 
 
     mark_waiting(email, job_id=job_id)
     logger.info(
-        "[ManualOTP] 等待手动输入验证码：email=%s timeout=%ss job=%s",
+        "[ManualOTP] Đang chờ nhập mã xác minh thủ công：email=%s timeout=%ss job=%s",
         email,
         timeout,
         job_id or "-",
     )
-    logger.info("[ManualOTP] 请打开邮箱 %s，在 WebUI 任务旁提交 6 位验证码", email)
+    logger.info("[ManualOTP] Vui lòng mở hộp thư %s，gửi mã xác minh 6 chữ số bên cạnh tác vụ WebUI", email)
 
     # CLI 交互兜底：如果有 TTY，也允许终端输入
     try:

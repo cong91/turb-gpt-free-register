@@ -1,23 +1,50 @@
+import sqlite3
 import unittest
 from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs, urlparse
 
+from config import email as email_config
 from config import twofa as twofa_config
-from core.account_export import (
-    BrowserPageTransport,
+from core.browser_transport import BrowserPageTransport, _ScriptResponse
+from core.chatgpt_session_auth import (
     _follow_reauth,
     _is_reauth_retryable_error,
-    _ScriptResponse,
     _trigger_reauth,
-    setup_2fa,
-    setup_2fa_for_registration,
 )
 from core.gmail_api_url_client import GmailApiUrlError
+from core.twofa_setup import setup_2fa
 
 EXPECTED_TWOFA_OTP_MAX_WAIT = int(getattr(twofa_config, "TWOFA_OTP_MAX_WAIT", 90) or 90)
 
 
 class AccountExportTwofaTransportTests(unittest.TestCase):
+    def setUp(self):
+        def block_access(*_args, **_kwargs):
+            self.fail("Unexpected SQLite or network access in offline 2FA test")
+
+        for target in (
+            "socket.socket.connect",
+            "socket.socket.connect_ex",
+            "socket.socket.sendto",
+            "socket.getaddrinfo",
+            "requests.sessions.Session.request",
+            "curl_cffi.requests.Session.request",
+            "curl_cffi.requests.AsyncSession.request",
+            "curl_cffi.Curl.perform",
+            "curl_cffi.AsyncCurl.add_handle",
+        ):
+            patcher = patch(target, side_effect=block_access)
+            guard = patcher.start()
+            self.addCleanup(patcher.stop)
+            self.addCleanup(guard.assert_not_called)
+        sqlite_guard = patch.object(sqlite3, "connect", side_effect=block_access)
+        sqlite_mock = sqlite_guard.start()
+        self.addCleanup(sqlite_guard.stop)
+        self.addCleanup(sqlite_mock.assert_not_called)
+        email_service = patch.object(email_config, "USE_EMAIL_SERVICE", True)
+        email_service.start()
+        self.addCleanup(email_service.stop)
+
     def test_rate_limit_reauth_error_is_retryable(self):
         self.assertTrue(_is_reauth_retryable_error(RuntimeError("HTTP 429: rate_limit_exceeded")))
 
@@ -30,14 +57,14 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
             )
         )
 
-    @patch("core.account_export.human_delay")
-    @patch("core.account_export._activate_totp")
+    @patch("core.twofa_setup.human_delay")
+    @patch("core.twofa_setup._activate_totp")
     @patch(
-        "core.account_export._enroll_totp",
+        "core.twofa_setup._enroll_totp",
         side_effect=[RuntimeError('HTTP 500: {"detail":"Request timeout"}'), ("SECRET", "session-id")],
     )
-    @patch("core.account_export.fetch_session", return_value={"accessToken": "home-token"})
-    @patch("core.account_export._open_twofa_action")
+    @patch("core.twofa_setup.fetch_session", return_value={"accessToken": "home-token"})
+    @patch("core.twofa_setup._open_twofa_action")
     def test_setup_2fa_retries_transient_enroll_timeout(
         self,
         open_action,
@@ -59,11 +86,11 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
         open_action.assert_called_once()
         fetch_session.assert_called_once()
 
-    @patch("core.account_export.human_delay")
-    @patch("core.account_export._activate_totp")
-    @patch("core.account_export._enroll_totp", side_effect=RuntimeError("HTTP 401: unauthorized"))
-    @patch("core.account_export.fetch_session", return_value={"accessToken": "home-token"})
-    @patch("core.account_export._open_twofa_action")
+    @patch("core.twofa_setup.human_delay")
+    @patch("core.twofa_setup._activate_totp")
+    @patch("core.twofa_setup._enroll_totp", side_effect=RuntimeError("HTTP 401: unauthorized"))
+    @patch("core.twofa_setup.fetch_session", return_value={"accessToken": "home-token"})
+    @patch("core.twofa_setup._open_twofa_action")
     def test_setup_2fa_does_not_retry_non_transient_enroll_error(
         self,
         _open_action,
@@ -78,15 +105,15 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
         enroll_totp.assert_called_once()
         activate_totp.assert_not_called()
 
-    @patch("core.account_export.human_delay")
+    @patch("core.twofa_setup.human_delay")
     @patch(
-        "core.account_export._activate_totp",
-        side_effect=[RuntimeError('HTTP 500: {"detail":"Request timeout"}'), True],
+        "core.twofa_setup._activate_totp",
+        side_effect=RuntimeError('HTTP 500: {"detail":"Request timeout"}'),
     )
-    @patch("core.account_export._enroll_totp", return_value=("SECRET", "session-id"))
-    @patch("core.account_export.fetch_session", return_value={"accessToken": "home-token"})
-    @patch("core.account_export._open_twofa_action")
-    def test_setup_2fa_retries_transient_activate_timeout(
+    @patch("core.twofa_setup._enroll_totp", return_value=("SECRET", "session-id"))
+    @patch("core.twofa_setup.fetch_session", return_value={"accessToken": "home-token"})
+    @patch("core.twofa_setup._open_twofa_action")
+    def test_setup_2fa_does_not_retry_transient_activate_timeout(
         self,
         _open_action,
         _fetch_session,
@@ -94,31 +121,53 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
         activate_totp,
         _human_delay,
     ):
-        secret = setup_2fa(Mock(), "user@example.com")
+        with self.assertRaisesRegex(RuntimeError, "2FA activate failed"):
+            setup_2fa(Mock(), "user@example.com")
 
-        self.assertEqual(secret, "SECRET")
-        self.assertEqual(activate_totp.call_count, 2)
+        activate_totp.assert_called_once()
 
-    def test_registration_twofa_always_reauthenticates_before_enrollment(self):
-        transport = Mock()
+    @patch("core.twofa_setup._activate_totp")
+    @patch("core.twofa_setup._enroll_totp", return_value=("SECRET", "session-id"))
+    @patch("core.twofa_setup.fetch_session", return_value={"accessToken": "home-token"})
+    @patch("core.twofa_setup._open_twofa_action")
+    @patch("core.twofa_setup.human_delay")
+    @patch("core.chatgpt_bootstrap.authenticated_bootstrap")
+    def test_setup_twofa_wraps_raw_cloak_driver_before_navigation(
+        self, bootstrap, _human_delay, open_action, fetch, enroll, activate,
+    ):
+        class RawCloakDriver:
+            def __init__(self):
+                self.execute_async_script = Mock()
+                self.get_cookie = Mock(return_value={"value": "device"})
 
-        with patch("core.account_export.setup_2fa", return_value="SECRET") as setup:
-            secret = setup_2fa_for_registration(transport, "user@example.com")
+        driver = RawCloakDriver()
+        self.assertEqual(setup_2fa(driver, "user@example.com", access_token="stored-token"), "SECRET")
 
-        self.assertEqual(secret, "SECRET")
-        setup.assert_called_once_with(transport, "user@example.com", reauth=True)
+        for operation in (bootstrap, open_action, enroll, activate):
+            self.assertIsInstance(operation.call_args.args[0], BrowserPageTransport)
+            self.assertIs(operation.call_args.args[0].driver, driver)
+        fetch.assert_not_called()
 
-    def test_registration_twofa_does_not_fallback_to_unreauthenticated_session(self):
+    def test_setup_with_reauth_does_not_fall_back_to_the_existing_session(self):
         transport = Mock()
         error = RuntimeError("HTTP 401: recent_auth_required")
 
-        with patch("core.account_export.setup_2fa", side_effect=error) as setup:  # noqa: SIM117
-            with self.assertRaises(RuntimeError) as raised:
-                setup_2fa_for_registration(transport, "user@example.com")
+        with (
+            patch("core.email_provider.snapshot_verification_code", return_value=None),
+            patch("core.twofa_setup._trigger_reauth", side_effect=error) as trigger,
+            patch("core.twofa_setup.human_delay"),
+            patch("core.twofa_setup._open_twofa_action") as open_action,
+            patch("core.twofa_setup.fetch_session") as fetch_session,
+            patch("core.twofa_setup._enroll_totp") as enroll,
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            setup_2fa(transport, "user@example.com", reauth=True, retry_enroll=False)
 
         self.assertIs(raised.exception, error)
-        setup.assert_called_once_with(transport, "user@example.com", reauth=True)
-
+        trigger.assert_called_once_with(transport, "user@example.com")
+        open_action.assert_not_called()
+        fetch_session.assert_not_called()
+        enroll.assert_not_called()
     def test_reauth_uses_password_reauth_route_to_trigger_new_otp(self):
         transport = Mock()
         transport.device_id = "device-id"
@@ -170,7 +219,10 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
         response = Mock(url="https://auth.openai.com/email-verification")
         transport.get.return_value = response
 
-        with patch("core.openai_auth.send_email_otp") as send_email_otp:
+        with (
+            patch("core.chatgpt_session_auth.time"),
+            patch("core.openai_auth.send_email_otp") as send_email_otp,
+        ):
             final_url = _follow_reauth(
                 transport,
                 "https://auth.openai.com/api/accounts/authorize?state=state",
@@ -179,25 +231,95 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
         self.assertEqual(final_url, "https://auth.openai.com/email-verification")
         send_email_otp.assert_not_called()
 
+    def test_reauth_snapshots_stale_otp_and_acknowledges_only_validated_code(self):
+        transport = Mock()
+        events = []
+
+        def snapshot(email, *, stage):
+            events.append(("snapshot", email, stage))
+            return "111111"
+
+        def validate(_session, code):
+            events.append(("validate", code))
+            return "continue-url"
+
+        def acknowledge(email, code, *, stage):
+            events.append(("acknowledge", email, code, stage))
+
+        with (
+            patch("core.twofa_setup.time", Mock(time=Mock(return_value=100.0))),
+            patch("core.twofa_setup.human_delay"),
+            patch("core.twofa_setup._trigger_reauth", return_value="auth-url"),
+            patch("core.twofa_setup._follow_reauth"),
+            patch("core.twofa_setup._validate_reauth_otp", side_effect=validate),
+            patch("core.twofa_setup._exchange_new_token", return_value="reauth-token"),
+            patch("core.twofa_setup._enroll_totp", return_value=("SECRET", "session-id")),
+            patch("core.twofa_setup._activate_totp"),
+            patch("core.email_provider.snapshot_verification_code", side_effect=snapshot),
+            patch("core.email_provider.wait_for_otp", return_value="222222") as wait_for_otp,
+            patch("core.email_provider.acknowledge_verification_code", side_effect=acknowledge),
+        ):
+            secret = setup_2fa(transport, "user@example.com", reauth=True)
+
+        self.assertEqual(secret, "SECRET")
+        wait_for_otp.assert_called_once_with(
+            "user@example.com",
+            after_ts=100.0,
+            before_code="111111",
+            max_wait=EXPECTED_TWOFA_OTP_MAX_WAIT,
+            stage="twofa_reauth_email_otp",
+        )
+        self.assertEqual(
+            events,
+            [
+                ("snapshot", "user@example.com", "twofa_reauth_request"),
+                ("validate", "222222"),
+                ("acknowledge", "user@example.com", "222222", "twofa_reauth_email_otp"),
+            ],
+        )
+
+    def test_reauth_does_not_acknowledge_rejected_otp(self):
+        transport = Mock()
+        with (
+            patch("core.twofa_setup.time", Mock(time=Mock(return_value=100.0))),
+            patch("core.twofa_setup.human_delay"),
+            patch("core.twofa_setup._trigger_reauth", return_value="auth-url"),
+            patch("core.twofa_setup._follow_reauth"),
+            patch("core.twofa_setup._validate_reauth_otp", side_effect=RuntimeError("rejected")),
+            patch("core.twofa_setup._exchange_new_token") as exchange_token,
+            patch("core.twofa_setup._enroll_totp") as enroll_totp,
+            patch("core.email_provider.snapshot_verification_code", return_value=None),
+            patch("core.email_provider.wait_for_otp", return_value="111111"),
+            patch("core.email_provider.acknowledge_verification_code") as acknowledge,
+            self.assertRaisesRegex(RuntimeError, "rejected"),
+        ):
+            setup_2fa(transport, "user@example.com", reauth=True)
+
+        acknowledge.assert_not_called()
+        exchange_token.assert_not_called()
+        enroll_totp.assert_not_called()
+
     def test_wrong_reauth_otp_logs_in_again_and_fetches_fresh_code(self):
         transport = Mock()
         with (
-            patch("core.account_export.time.time", side_effect=[100.0, 200.0]),
-            patch("core.account_export.human_delay"),
-            patch("core.account_export.time.sleep"),
-            patch("core.account_export._trigger_reauth", side_effect=["first-auth-url", "second-auth-url"]) as trigger_reauth,
-            patch("core.account_export._follow_reauth") as follow_reauth,
+            patch("core.twofa_setup.time", Mock(time=Mock(side_effect=[100.0, 200.0]))),
+            patch("core.twofa_setup.human_delay"),
+            patch("core.twofa_setup.time.sleep"),
+            patch("core.twofa_setup._trigger_reauth", side_effect=["first-auth-url", "second-auth-url"]) as trigger_reauth,
+            patch("core.twofa_setup._follow_reauth") as follow_reauth,
             patch(
-                "core.account_export._validate_reauth_otp",
+                "core.twofa_setup._validate_reauth_otp",
                 side_effect=[
                     RuntimeError('HTTP 401: {"code":"wrong_email_otp_code"}'),
                     "continue-url",
                 ],
             ) as validate_otp,
-            patch("core.account_export._exchange_new_token", return_value="reauth-token") as exchange_token,
-            patch("core.account_export._enroll_totp", return_value=("SECRET", "session-id")) as enroll_totp,
-            patch("core.account_export._activate_totp") as activate_totp,
+            patch("core.twofa_setup._exchange_new_token", return_value="reauth-token") as exchange_token,
+            patch("core.twofa_setup._enroll_totp", return_value=("SECRET", "session-id")) as enroll_totp,
+            patch("core.twofa_setup._activate_totp") as activate_totp,
+            patch("core.email_provider.snapshot_verification_code", return_value=None) as snapshot,
             patch("core.email_provider.wait_for_otp", side_effect=["111111", "222222"]) as wait_for_otp,
+            patch("core.email_provider.acknowledge_verification_code") as acknowledge,
             patch("core.openai_auth.send_email_otp") as resend_otp,
         ):
             secret = setup_2fa(transport, "user@example.com", reauth=True)
@@ -237,6 +359,13 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
             validate_otp.call_args_list,
             [call(transport, "111111"), call(transport, "222222")],
         )
+        self.assertEqual(
+            snapshot.call_args_list,
+            [call("user@example.com", stage="twofa_reauth_request")] * 2,
+        )
+        acknowledge.assert_called_once_with(
+            "user@example.com", "222222", stage="twofa_reauth_email_otp"
+        )
         resend_otp.assert_called_once_with(
             transport,
             referer="https://auth.openai.com/email-verification",
@@ -249,22 +378,24 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
     def test_invalid_auth_step_reauth_logs_in_again_and_fetches_fresh_code(self):
         transport = Mock()
         with (
-            patch("core.account_export.time.time", side_effect=[100.0, 200.0]),
-            patch("core.account_export.human_delay"),
-            patch("core.account_export.time.sleep"),
-            patch("core.account_export._trigger_reauth", side_effect=["first-auth-url", "second-auth-url"]) as trigger_reauth,
-            patch("core.account_export._follow_reauth"),
+            patch("core.twofa_setup.time", Mock(time=Mock(side_effect=[100.0, 200.0]))),
+            patch("core.twofa_setup.human_delay"),
+            patch("core.twofa_setup.time.sleep"),
+            patch("core.twofa_setup._trigger_reauth", side_effect=["first-auth-url", "second-auth-url"]) as trigger_reauth,
+            patch("core.twofa_setup._follow_reauth"),
             patch(
-                "core.account_export._validate_reauth_otp",
+                "core.twofa_setup._validate_reauth_otp",
                 side_effect=[
                     RuntimeError('HTTP 400: {"code":"invalid_auth_step"}'),
                     "continue-url",
                 ],
             ) as validate_otp,
-            patch("core.account_export._exchange_new_token", return_value="reauth-token") as exchange_token,
-            patch("core.account_export._enroll_totp", return_value=("SECRET", "session-id")) as enroll_totp,
-            patch("core.account_export._activate_totp") as activate_totp,
+            patch("core.twofa_setup._exchange_new_token", return_value="reauth-token") as exchange_token,
+            patch("core.twofa_setup._enroll_totp", return_value=("SECRET", "session-id")) as enroll_totp,
+            patch("core.twofa_setup._activate_totp") as activate_totp,
+            patch("core.email_provider.snapshot_verification_code", return_value=None),
             patch("core.email_provider.wait_for_otp", side_effect=["111111", "222222"]) as wait_for_otp,
+            patch("core.email_provider.acknowledge_verification_code"),
             patch("core.openai_auth.send_email_otp"),
         ):
             secret = setup_2fa(transport, "user@example.com", reauth=True)
@@ -300,19 +431,21 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
 
         transport = Mock()
         with (
-            patch("core.account_export.time.time", side_effect=[100.0, 200.0]),
-            patch("core.account_export.human_delay"),
-            patch("core.account_export.time.sleep"),
+            patch("core.twofa_setup.time", Mock(time=Mock(side_effect=[100.0, 200.0]))),
+            patch("core.twofa_setup.human_delay"),
+            patch("core.twofa_setup.time.sleep"),
             patch(
-                "core.account_export._trigger_reauth",
+                "core.twofa_setup._trigger_reauth",
                 side_effect=[TimeoutException("Message: script timeout"), "second-auth-url"],
             ) as trigger_reauth,
-            patch("core.account_export._follow_reauth"),
-            patch("core.account_export._validate_reauth_otp", return_value="continue-url") as validate_otp,
-            patch("core.account_export._exchange_new_token", return_value="reauth-token") as exchange_token,
-            patch("core.account_export._enroll_totp", return_value=("SECRET", "session-id")) as enroll_totp,
-            patch("core.account_export._activate_totp") as activate_totp,
+            patch("core.twofa_setup._follow_reauth"),
+            patch("core.twofa_setup._validate_reauth_otp", return_value="continue-url") as validate_otp,
+            patch("core.twofa_setup._exchange_new_token", return_value="reauth-token") as exchange_token,
+            patch("core.twofa_setup._enroll_totp", return_value=("SECRET", "session-id")) as enroll_totp,
+            patch("core.twofa_setup._activate_totp") as activate_totp,
+            patch("core.email_provider.snapshot_verification_code", return_value=None),
             patch("core.email_provider.wait_for_otp", return_value="222222") as wait_for_otp,
+            patch("core.email_provider.acknowledge_verification_code"),
             patch("core.openai_auth.send_email_otp"),
         ):
             secret = setup_2fa(transport, "user@example.com", reauth=True)
@@ -339,15 +472,16 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
     def test_reauth_retries_when_provider_does_not_publish_a_new_otp(self):
         transport = Mock()
         with (
-            patch("core.account_export.time.time", side_effect=[100.0, 200.0]),
-            patch("core.account_export.human_delay"),
-            patch("core.account_export.time.sleep"),
-            patch("core.account_export._trigger_reauth", side_effect=["first-auth-url", "second-auth-url"]) as trigger_reauth,
-            patch("core.account_export._follow_reauth") as follow_reauth,
-            patch("core.account_export._validate_reauth_otp", return_value="continue-url") as validate_otp,
-            patch("core.account_export._exchange_new_token", return_value="reauth-token"),
-            patch("core.account_export._enroll_totp", return_value=("SECRET", "session-id")),
-            patch("core.account_export._activate_totp"),
+            patch("core.twofa_setup.time", Mock(time=Mock(side_effect=[100.0, 200.0]))),
+            patch("core.twofa_setup.human_delay"),
+            patch("core.twofa_setup.time.sleep"),
+            patch("core.twofa_setup._trigger_reauth", side_effect=["first-auth-url", "second-auth-url"]) as trigger_reauth,
+            patch("core.twofa_setup._follow_reauth") as follow_reauth,
+            patch("core.twofa_setup._validate_reauth_otp", return_value="continue-url") as validate_otp,
+            patch("core.twofa_setup._exchange_new_token", return_value="reauth-token"),
+            patch("core.twofa_setup._enroll_totp", return_value=("SECRET", "session-id")),
+            patch("core.twofa_setup._activate_totp"),
+            patch("core.email_provider.snapshot_verification_code", return_value=None),
             patch(
                 "core.email_provider.wait_for_otp",
                 side_effect=[
@@ -355,6 +489,7 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
                     "222222",
                 ],
             ) as wait_for_otp,
+            patch("core.email_provider.acknowledge_verification_code"),
             patch("core.openai_auth.send_email_otp"),
         ):
             secret = setup_2fa(transport, "user@example.com", reauth=True)
@@ -393,16 +528,17 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
             "https://auth.openai.com/error?errorCode=rate_limit_exceeded"
         )
         with (
-            patch("core.account_export.time.time", side_effect=[100.0, 200.0, 300.0]),
-            patch("core.account_export.human_delay") as human_delay,
-            patch("core.account_export._trigger_reauth", side_effect=["first-url", "second-url", "third-url"]),
-            patch("core.account_export._follow_reauth", side_effect=[rate_limit_error, rate_limit_error, "email-url"]),
-            patch("core.account_export._validate_reauth_otp", return_value="continue-url"),
-            patch("core.account_export._exchange_new_token", return_value="reauth-token"),
-            patch("core.account_export._enroll_totp", return_value=("SECRET", "session-id")),
-            patch("core.account_export._activate_totp"),
+            patch("core.twofa_setup.time", Mock(time=Mock(side_effect=[100.0, 200.0, 300.0]))),
+            patch("core.twofa_setup.human_delay") as human_delay,
+            patch("core.twofa_setup._trigger_reauth", side_effect=["first-url", "second-url", "third-url"]),
+            patch("core.twofa_setup._follow_reauth", side_effect=[rate_limit_error, rate_limit_error, "email-url"]),
+            patch("core.twofa_setup._validate_reauth_otp", return_value="continue-url"),
+            patch("core.twofa_setup._exchange_new_token", return_value="reauth-token"),
+            patch("core.twofa_setup._enroll_totp", return_value=("SECRET", "session-id")),
+            patch("core.twofa_setup._activate_totp"),
             patch("core.email_provider.wait_for_otp", return_value="333333"),
             patch("core.email_provider.snapshot_verification_code", return_value=None),
+            patch("core.email_provider.acknowledge_verification_code"),
             patch("core.openai_auth.send_email_otp"),
         ):
             secret = setup_2fa(transport, "user@example.com", reauth=True)
@@ -415,17 +551,21 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
         ]
         self.assertEqual(retry_backoffs, [(15.0, 18.75), (30.0, 37.5)])
 
-    @patch("core.account_export.human_delay")
-    @patch("core.account_export._activate_totp")
-    @patch("core.account_export._enroll_totp", return_value=("SECRET", "session-id"))
-    @patch("core.account_export._exchange_new_token", return_value="reauth-token")
-    @patch("core.account_export._validate_reauth_otp", return_value="continue-url")
-    @patch("core.account_export._follow_reauth")
-    @patch("core.account_export._trigger_reauth", return_value="auth-url")
+    @patch("core.twofa_setup.human_delay")
+    @patch("core.twofa_setup._activate_totp")
+    @patch("core.twofa_setup._enroll_totp", return_value=("SECRET", "session-id"))
+    @patch("core.twofa_setup._exchange_new_token", return_value="reauth-token")
+    @patch("core.twofa_setup._validate_reauth_otp", return_value="continue-url")
+    @patch("core.twofa_setup._follow_reauth")
+    @patch("core.twofa_setup._trigger_reauth", return_value="auth-url")
+    @patch("core.email_provider.snapshot_verification_code", return_value=None)
+    @patch("core.email_provider.acknowledge_verification_code")
     @patch("core.email_provider.wait_for_otp", return_value="123456")
     def test_saved_account_twofa_retry_uses_email_reauth(
         self,
         wait_for_otp,
+        _acknowledge,
+        _snapshot,
         trigger_reauth,
         follow_reauth,
         validate_otp,
@@ -447,10 +587,10 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
         enroll_totp.assert_called_once_with(transport, "reauth-token")
         activate_totp.assert_called_once_with(transport, "reauth-token", "SECRET", "session-id")
 
-    @patch("core.account_export.human_delay")
-    @patch("core.account_export._activate_totp")
-    @patch("core.account_export._enroll_totp", return_value=("SECRET", "session-id"))
-    @patch("core.account_export.fetch_session", return_value={"accessToken": "home-token"})
+    @patch("core.twofa_setup.human_delay")
+    @patch("core.twofa_setup._activate_totp")
+    @patch("core.twofa_setup._enroll_totp", return_value=("SECRET", "session-id"))
+    @patch("core.twofa_setup.fetch_session", return_value={"accessToken": "home-token"})
     @patch("core.email_provider.wait_for_otp")
     def test_setup_2fa_uses_home_action_without_email_reauth(
         self,
@@ -486,11 +626,11 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
         wait_for_otp.assert_not_called()
 
     @patch("core.chatgpt_bootstrap.authenticated_bootstrap")
-    @patch("core.account_export._open_twofa_action")
-    @patch("core.account_export.fetch_session")
-    @patch("core.account_export._enroll_totp", return_value=("SECRET", "session-id"))
-    @patch("core.account_export._activate_totp")
-    @patch("core.account_export.human_delay")
+    @patch("core.twofa_setup._open_twofa_action")
+    @patch("core.twofa_setup.fetch_session")
+    @patch("core.twofa_setup._enroll_totp", return_value=("SECRET", "session-id"))
+    @patch("core.twofa_setup._activate_totp")
+    @patch("core.twofa_setup.human_delay")
     def test_setup_2fa_uses_explicit_token_without_fetching_stale_session(
         self,
         _human_delay,
@@ -500,26 +640,26 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
         open_action,
         bootstrap,
     ):
-        transport = Mock()
+        for bootstrap_error in (None, RuntimeError("optional bootstrap failed")):
+            with self.subTest(bootstrap_error=bootstrap_error):
+                transport = Mock()
+                bootstrap.side_effect = bootstrap_error
+                for operation in (bootstrap, open_action, fetch_session, enroll_totp, activate_totp):
+                    operation.reset_mock()
 
-        secret = setup_2fa(transport, "user@example.com", access_token="oauth-token")
+                secret = setup_2fa(transport, "user@example.com", access_token="oauth-token")
 
-        self.assertEqual(secret, "SECRET")
-        bootstrap.assert_called_once_with(transport, "oauth-token", strict=False)
-        open_action.assert_called_once_with(transport)
-        fetch_session.assert_not_called()
-        enroll_totp.assert_called_once_with(transport, "oauth-token")
-        activate_totp.assert_called_once_with(
-            transport,
-            "oauth-token",
-            "SECRET",
-            "session-id",
-        )
+                self.assertEqual(secret, "SECRET")
+                bootstrap.assert_called_once_with(transport, "oauth-token", strict=False, include_plan_check=False)
+                open_action.assert_called_once_with(transport)
+                fetch_session.assert_not_called()
+                enroll_totp.assert_called_once_with(transport, "oauth-token")
+                activate_totp.assert_called_once_with(transport, "oauth-token", "SECRET", "session-id")
 
-    @patch("core.account_export.human_delay")
-    @patch("core.account_export._activate_totp")
-    @patch("core.account_export._enroll_totp", return_value=("SECRET", "session-id"))
-    @patch("core.account_export.fetch_session", return_value={"accessToken": "home-token"})
+    @patch("core.twofa_setup.human_delay")
+    @patch("core.twofa_setup._activate_totp")
+    @patch("core.twofa_setup._enroll_totp", return_value=("SECRET", "session-id"))
+    @patch("core.twofa_setup.fetch_session", return_value={"accessToken": "home-token"})
     def test_setup_2fa_opens_home_action_for_protocol_session(
         self,
         fetch_session,
@@ -564,11 +704,11 @@ class AccountExportTwofaTransportTests(unittest.TestCase):
             "session-id",
         )
 
-    @patch("core.account_export._open_twofa_action")
-    @patch("core.account_export.fetch_session", return_value={"accessToken": "home-token"})
-    @patch("core.account_export._enroll_totp", return_value=("SECRET", "session-id"))
-    @patch("core.account_export._activate_totp")
-    @patch("core.account_export.human_delay")
+    @patch("core.twofa_setup._open_twofa_action")
+    @patch("core.twofa_setup.fetch_session", return_value={"accessToken": "home-token"})
+    @patch("core.twofa_setup._enroll_totp", return_value=("SECRET", "session-id"))
+    @patch("core.twofa_setup._activate_totp")
+    @patch("core.twofa_setup.human_delay")
     def test_setup_2fa_without_reauth_uses_home_action(
         self,
         _human_delay,

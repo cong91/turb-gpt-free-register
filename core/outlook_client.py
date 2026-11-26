@@ -164,7 +164,7 @@ def _get_security_session(http: CurlSession) -> dict:
             "sessionKey":   data["sessionKey"],
             "expiresAtMs":  expires_ms,
         }
-        logger.debug(f"[Outlook] 安全会话已刷新 sessionId={data['sessionId'][:8]}…")
+        logger.debug(f"[Outlook] Đã làm mới phiên bảo mật sessionId={data['sessionId'][:8]}…")
         return _sec_session
 
 
@@ -209,7 +209,7 @@ def _secure_post(http: CurlSession, url: str, payload: dict, retry: int = 0) -> 
     )
 
     if resp.status_code in (401, 403) and retry < 1:
-        logger.warning(f"[Outlook] {resp.status_code}，刷新安全会话后重试...")
+        logger.warning(f"[Outlook] {resp.status_code}， thử lại sau khi làm mới phiên bảo mật...")
         with _sec_session_lock:
             _sec_session = None
         return _secure_post(http, url, payload, retry + 1)
@@ -244,7 +244,7 @@ def _parse_accounts_file(path: Path) -> list[OutlookAccount]:
             accounts.append(OutlookAccount(email, password, client_id, refresh_token, recovery_email, recovery_code))
         else:
             logger.warning(
-                f"[Outlook] {path.name} 第 {lineno} 行格式不符（期望 4 段或 6 段，实际 {len(parts)}），已跳过"
+                f"[Outlook] {path.name} Dòng {lineno}  có định dạng không hợp lệ（cần 4 phần hoặc 6 phần， thực tế có {len(parts)}）， đã bỏ qua"
             )
             continue
     return accounts
@@ -276,7 +276,7 @@ def pick_account() -> OutlookAccount:
         refresh_token=row["refresh_token"],
     )
     _CONTEXT_CACHE[_cache_key(account.email)] = account
-    logger.info(f"[Outlook] 选中账号: {account.email}（DB id={row['id']}）")
+    logger.info(f"[Outlook] Đã chọn tài khoản: {account.email}（DB id={row['id']}）")
     return account
 
 
@@ -619,7 +619,7 @@ def _ms_access_token(
                 # Microsoft Graph 对个人 Outlook/MSA 账号可能返回 opaque access_token，
                 # 不一定是 JWT；Graph 仍然接受。不能用是否包含 "." 判断是否可用。
                 _MS_TOKEN_CACHE[cache_key] = (f"{kind}:{token}", now + max(300, expires_in - 60))
-                logger.debug("[Outlook] Microsoft token 获取成功 kind=%s jwt=%s", kind, _token_looks_jwt(token))
+                logger.debug("[Outlook] Microsoft token đã lấy thành công kind=%s jwt=%s", kind, _token_looks_jwt(token))
                 return token, kind
         if _is_oauth_fatal_error(last_text):
             reason = _compact_oauth_error(last_text)
@@ -669,7 +669,7 @@ def _live_imap_access_token(account: OutlookAccount, http: CurlSession | None = 
             expires_in = int((data or {}).get("expires_in") or 3600)
             _MS_TOKEN_CACHE[cache_key] = (f"live_imap:{token}", now + max(300, expires_in - 60))
             scope = str((data or {}).get("scope") or "")
-            logger.debug("[Outlook] Live IMAP(New) token 获取成功 scope=%s", scope[:160])
+            logger.debug("[Outlook] Live IMAP(New) token đã lấy thành công scope=%s", scope[:160])
             return token
         raise OutlookClientError(f"Live IMAP(New) refresh_token 换 token 失败: {text[:500]}")
     finally:
@@ -755,7 +755,7 @@ def _fetch_outlook_rest_messages(http: CurlSession, token: str) -> list[dict]:
             break
         # 字段名不兼容时自动降级下一套参数。
         if resp.status_code == 400 and ("Could not find a property" in text or "ParseUri" in text):
-            logger.debug("[Outlook] Outlook REST 参数不兼容，降级重试: %s", text[:220])
+            logger.debug("[Outlook] Outlook REST tham số không tương thích， thử lại với tham số đơn giản hơn: %s", text[:220])
             continue
         raise OutlookClientError(f"Outlook REST messages HTTP {resp.status_code}: {text[:500]}")
     if data is None:
@@ -788,7 +788,7 @@ def _fetch_outlook_rest_messages(http: CurlSession, token: str) -> list[dict]:
             "body": body_obj.get("Content") or body_obj.get("content") or "",
             "html": body_obj.get("Content") or body_obj.get("content") or "",
         })
-    logger.debug(f"[Outlook] Outlook REST 直连拿到 {len(out)} 封邮件")
+    logger.debug(f"[Outlook] Outlook REST nhận trực tiếp {len(out)} thư")
     return out
 
 
@@ -801,7 +801,7 @@ def _fetch_imap_direct_messages(account: OutlookAccount) -> list[dict]:
             token = _live_imap_access_token(account, http=http)
             token_source = "live_imap_new"
         except Exception as live_exc:  # noqa: BLE001
-            logger.debug("[Outlook] Live IMAP(New) token 获取失败，尝试 Entra IMAP token: %s", str(live_exc)[:220])
+            logger.debug("[Outlook] Live IMAP(New) token không lấy được， thử Entra IMAP token: %s", str(live_exc)[:220])
             token, _kind = _ms_access_token(account, http=http, preferred_kind="outlook")
             token_source = "entra_outlook"
         auth_string = f"user={account.email}\x01auth=Bearer {token}\x01\x01"
@@ -816,7 +816,7 @@ def _fetch_imap_direct_messages(account: OutlookAccount) -> list[dict]:
             raise OutlookClientError(f"IMAP search 失败: {status}")
         ids = msg_ids[0].split() if msg_ids and msg_ids[0] else []
         if not ids:
-            logger.debug("[Outlook] 本地 IMAP 收件箱为空")
+            logger.debug("[Outlook] Qua IMAP cục bộ hộp thư đến trống")
             return []
 
         out = []
@@ -833,14 +833,14 @@ def _fetch_imap_direct_messages(account: OutlookAccount) -> list[dict]:
                 item["_fetch_source"] = "imap_new" if token_source == "live_imap_new" else "imap_entra_outlook"
                 out.append(item)
             except Exception as exc:  # noqa: BLE001
-                logger.debug("[Outlook] 本地 IMAP 解析邮件失败 mid=%s: %s", mid, exc)
+                logger.debug("[Outlook] Qua IMAP cục bộ không thể phân tích thư mid=%s: %s", mid, exc)
         if token_source == "live_imap_new":
-            logger.info("[Outlook] 本地 IMAP(New) 直连拿到 %s 封邮件", len(out))
+            logger.info("[Outlook] Qua IMAP(New) cục bộ nhận trực tiếp %s thư", len(out))
         else:
-            logger.info("[Outlook] 本地 IMAP 直连拿到 %s 封邮件 token_source=%s", len(out), token_source)
+            logger.info("[Outlook] Qua IMAP cục bộ nhận trực tiếp %s thư token_source=%s", len(out), token_source)
         return out
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[Outlook] 本地 IMAP 直连失败: %s: %s", type(exc).__name__, exc)
+        logger.warning("[Outlook] Qua IMAP cục bộ kết nối trực tiếp thất bại: %s: %s", type(exc).__name__, exc)
         return []
     finally:
         try:
@@ -855,7 +855,7 @@ def _fetch_via_graph_direct(account: OutlookAccount) -> list[dict]:
     """直连 Microsoft API 读取 Inbox 最新邮件；Graph 不兼容时自动 Outlook REST。"""
     fatal_reason = _ms_token_fatal_reason(account)
     if fatal_reason:
-        logger.debug("[Outlook] 跳过 Graph/REST：OAuth 已知不可用：%s", fatal_reason)
+        logger.debug("[Outlook] Bỏ qua Graph/REST：OAuth không khả dụng theo kiểm tra trước đó：%s", fatal_reason)
         return []
     http = _ms_http()
     try:
@@ -863,20 +863,20 @@ def _fetch_via_graph_direct(account: OutlookAccount) -> list[dict]:
         if kind == "graph":
             try:
                 out = _fetch_graph_messages(http, token)
-                logger.debug(f"[Outlook] Microsoft Graph 直连拿到 {len(out)} 封邮件")
+                logger.debug(f"[Outlook] Microsoft Graph nhận trực tiếp {len(out)} thư")
                 return out
             except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[Outlook] Microsoft Graph 读取失败，尝试 Outlook REST: {type(exc).__name__}: {exc}")
+                logger.warning(f"[Outlook] Microsoft Graph đọc thư thất bại， thử Outlook REST: {type(exc).__name__}: {exc}")
                 # 重新取 Outlook REST token。注意不能继续复用 Graph token；
                 # Graph token 的 audience 是 graph.microsoft.com，拿去请求
                 # outlook.office.com/api/v2.0 会返回 401。
                 _MS_TOKEN_CACHE.pop(f"{account.email}|{account.client_id}|{account.refresh_token[:24]}", None)
                 token, kind = _ms_access_token(account, http=http, preferred_kind="outlook")
         out = _fetch_outlook_rest_messages(http, token)
-        logger.debug(f"[Outlook] Outlook REST 直连拿到 {len(out)} 封邮件")
+        logger.debug(f"[Outlook] Outlook REST nhận trực tiếp {len(out)} thư")
         return out
     except Exception as exc:  # noqa: BLE001
-        logger.warning(f"[Outlook] Microsoft/Outlook 直连失败: {type(exc).__name__}: {exc}")
+        logger.warning(f"[Outlook] Microsoft/Outlook kết nối trực tiếp thất bại: {type(exc).__name__}: {exc}")
         return []
     finally:
         http.close()
@@ -919,15 +919,15 @@ def _fetch_via(session: CurlSession, protocol: str, account: OutlookAccount) -> 
     try:
         data = _secure_post(session, url, payload)
     except OutlookClientError as exc:
-        logger.warning(f"[Outlook] {protocol} 请求失败: {exc}")
+        logger.warning(f"[Outlook] {protocol} yêu cầu thất bại: {exc}")
         if mode == "auto" and _is_remote_disabled_error(exc):
             _REMOTE_DISABLED = True
-            logger.warning("[Outlook] 远端取件服务已禁用，自动切换为 Microsoft Graph 直连模式")
+            logger.warning("[Outlook] Dịch vụ lấy thư từ xa đã bị tắt， tự động chuyển sang Microsoft Graph kết nối trực tiếp")
             if protocol == "graph":
                 return _fetch_via_graph_direct(account)
         return []
     except Exception as exc:  # noqa: BLE001
-        logger.warning(f"[Outlook] {protocol} 请求异常: {type(exc).__name__}: {exc}")
+        logger.warning(f"[Outlook] {protocol} lỗi khi gửi yêu cầu: {type(exc).__name__}: {exc}")
         return []
 
     if not data.get("success"):
@@ -939,7 +939,7 @@ def _fetch_via(session: CurlSession, protocol: str, account: OutlookAccount) -> 
     for item in emails:
         if isinstance(item, dict):
             item.setdefault("_fetch_source", source)
-    logger.debug(f"[Outlook] {protocol} 拿到 {len(emails)} 封邮件 source={source}")
+    logger.debug(f"[Outlook] {protocol} nhận được {len(emails)} thư source={source}")
     return emails
 
 
@@ -1007,8 +1007,8 @@ def fetch_latest_otp(
     session = _http_session()
 
     logger.info(
-        f"[Outlook] 开始轮询 {email} 的收件箱（mode={_outlook_fetch_mode()}, Graph + IMAP 本地直连，REST 兜底），"
-        f"最长 {max_wait or _email_cfg.OTP_MAX_WAIT}s, settle={settle}s..."
+        f"[Outlook] Bắt đầu kiểm tra định kỳ hộp thư đến của {email} （mode={_outlook_fetch_mode()}, Graph + IMAP kết nối trực tiếp từ máy cục bộ，REST dự phòng），"
+        f" tối đa {max_wait or _email_cfg.OTP_MAX_WAIT}s, settle={settle}s..."
     )
 
     # settle 状态机
@@ -1049,7 +1049,7 @@ def fetch_latest_otp(
                     "otp": bool(otp),
                     "subject": subject,
                 })
-            logger.info("[Outlook] 邮件诊断 top=%s", diag)
+            logger.info("[Outlook] Chẩn đoán thư top=%s", diag)
             last_diag_log = time.time()
 
         # 找出本轮"最新一封通过过滤的 OpenAI 邮件"
@@ -1074,13 +1074,13 @@ def fetch_latest_otp(
             if ts > best_ts:
                 if best_otp:
                     logger.info(
-                        f"[Outlook] 发现更晚的 OTP={otp} (ts={item.get('date') or item.get('receivedDateTime')}, source={source}), "
-                        f"替换之前的 {best_otp}, 重置 settle 计时"
+                        f"[Outlook] Tìm thấy mã mới hơn mã xác minh (ts={item.get('date') or item.get('receivedDateTime')}, source={source}), "
+                        f"thay thế mã ứng viên trước đó, tính lại thời gian chờ settle từ đầu"
                     )
                 else:
                     logger.info(
-                        f"[Outlook] 首次锁定 OTP={otp}, source={source}, ts={item.get('date') or item.get('receivedDateTime')}, "
-                        f"subject={subject!r}, 等 {settle}s 看是否有更晚邮件..."
+                        f"[Outlook] Lần đầu chọn mã xác minh, source={source}, ts={item.get('date') or item.get('receivedDateTime')}, "
+                        f"subject={subject!r}, chờ {settle}s để xem có thư mới hơn không..."
                     )
                 best_otp = otp
                 best_ts = ts
@@ -1094,7 +1094,7 @@ def fetch_latest_otp(
         now = time.time()
         if best_otp and settle_until is not None and now >= settle_until:
             logger.info(
-                f"[Outlook] settle 完成，返回 OTP={best_otp}, source={best_source or best_protocol}, protocol={best_protocol}, "
+                f"[Outlook] Đã hoàn tất settle và nhận mã xác minh, source={best_source or best_protocol}, protocol={best_protocol}, "
                 f"subject={best_subject!r}"
             )
             return best_otp
@@ -1102,19 +1102,19 @@ def fetch_latest_otp(
         remaining = int(deadline - now)
         if best_otp:
             logger.info(
-                f"[Outlook] 已锁定候选 OTP={best_otp}，等 settle 中"
-                f"（剩余 settle ~{int(settle_until - now)}s, 总剩余 {remaining}s）..."
+                f"[Outlook] Đã chọn mã xác minh ứng viên，đang chờ hết thời gian settle "
+                f"（còn settle ~{int(settle_until - now)}s, tổng thời gian còn lại {remaining}s）..."
             )
         else:
             logger.info(
-                f"[Outlook] 暂未收到符合条件的 OpenAI 邮件，{interval}s 后重试（剩余 {remaining}s）..."
+                f"[Outlook] Chưa nhận được thư từ OpenAI phù hợp，{interval}s nữa sẽ thử lại（còn {remaining}s）..."
             )
         time.sleep(interval)
 
     # 超时但已经锁定过候选（settle 没等到结束就到 deadline 了）
     if best_otp:
         logger.warning(
-            f"[Outlook] 总超时但已有候选，返回 OTP={best_otp}, source={best_source or best_protocol} (subject={best_subject!r})"
+            f"[Outlook] Đã hết thời gian chờ nhưng đã có mã xác minh ứng viên，trả về mã này, source={best_source or best_protocol} (subject={best_subject!r})"
         )
         return best_otp
 

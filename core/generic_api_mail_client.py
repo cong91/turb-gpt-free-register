@@ -141,7 +141,7 @@ def _fetch_public_inbox_page_otp(
         verify=False,
     )
     if resp.status_code != 200:
-        logger.debug("[GenericAPI] public inbox 页面 API HTTP %s: %s", resp.status_code, (resp.text or "")[:160])
+        logger.debug("[GenericAPI] public inbox trang API HTTP %s: %s", resp.status_code, (resp.text or "")[:160])
         return None
     try:
         data = resp.json()
@@ -203,7 +203,7 @@ def _fetch_public_inbox_page_otp(
                     ])
                     code = _extract_yangyang_openai_code(subject, detail_text)
             except Exception as exc:
-                logger.debug("[GenericAPI] public inbox 邮件详情读取失败: %s: %s", type(exc).__name__, exc)
+                logger.debug("[GenericAPI] public inbox không thể đọc chi tiết thư: %s: %s", type(exc).__name__, exc)
         if code:
             return code, {
                 "source": "public_inbox_page",
@@ -447,8 +447,7 @@ def _extract_structured_api_code(text: str, after_ts: float | None = None) -> tu
     msg_ts = _parse_generic_api_ts(ts_raw)
     if after_ts and msg_ts and msg_ts + 2 < after_ts:
         logger.debug(
-            "[GenericAPI] structured API 跳过旧验证码: code=%s ts=%s after=%s subject=%r",
-            code,
+            "[GenericAPI] Bỏ qua mã xác minh cũ từ API có cấu trúc: ts=%s after=%s subject=%r",
             ts_raw,
             time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(after_ts)),
             str(data.get("subject") or "")[:80],
@@ -495,7 +494,7 @@ def _fetch_yangyang_otp(
                     headers=headers,
                     after_ts=after_ts,
                 )
-            logger.debug(f"[GenericAPI] yangyang 邮件列表 HTTP {resp.status_code}: {resp.text[:160]}")
+            logger.debug(f"[GenericAPI] yangyang danh sách thư HTTP {resp.status_code}: {resp.text[:160]}")
             return None
         data = resp.json()
         page_items = data.get("items") or []
@@ -512,7 +511,7 @@ def _fetch_yangyang_otp(
         msg_ts = _parse_yangyang_ts(msg_ts_raw)
         if after_ts and msg_ts and msg_ts + 2 < after_ts:
             logger.debug(
-                "[GenericAPI] yangyang 跳过旧邮件: id=%s ts=%s after=%s subject=%r",
+                "[GenericAPI] yangyang bỏ qua thư cũ: id=%s ts=%s after=%s subject=%r",
                 item.get("id"), msg_ts_raw, time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(after_ts)),
                 item.get("subject") or "",
             )
@@ -527,7 +526,7 @@ def _fetch_yangyang_otp(
                 continue
             detail = detail_resp.json()
         except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[GenericAPI] yangyang 邮件详情读取失败: {type(exc).__name__}: {exc}")
+            logger.debug(f"[GenericAPI] yangyang không thể đọc chi tiết thư: {type(exc).__name__}: {exc}")
             continue
 
         raw_body = str(detail.get("body") or "")
@@ -536,7 +535,7 @@ def _fetch_yangyang_otp(
         code = _extract_yangyang_openai_code(subject, body)
         if code:
             logger.info(
-                f"[GenericAPI] yangyang 页面提取到 OTP={code}, "
+                f"[GenericAPI] yangyang trích xuất từ trang mã xác minh, "
                 f"mail_id={msg_id}, ts={detail.get('receivedAt') or item.get('received_at')}, subject={subject[:80]!r}"
             )
             return code, {
@@ -574,11 +573,11 @@ def _fetch_inline_messages_page_otp(
             verify=False,
         )
         if resp.status_code != 200:
-            logger.debug("[GenericAPI] inline messages 页面 HTTP %s: %s", resp.status_code, (resp.text or "")[:160])
+            logger.debug("[GenericAPI] inline messages trang HTTP %s: %s", resp.status_code, (resp.text or "")[:160])
             return None
         html = resp.text or ""
     except Exception as exc:  # noqa: BLE001
-        logger.debug("[GenericAPI] inline messages 页面读取失败: %s: %s", type(exc).__name__, exc)
+        logger.debug("[GenericAPI] inline messages không thể đọc trang: %s: %s", type(exc).__name__, exc)
         return None
 
     cards = re.findall(r"<article\b[^>]*class=[\"'][^\"']*mail-card[^\"']*[\"'][^>]*>(.*?)</article>", html, flags=re.DOTALL | re.IGNORECASE)
@@ -614,7 +613,7 @@ def _fetch_inline_messages_page_otp(
         msg_ts = float(item.get("msg_ts") or 0.0)
         if after_ts and msg_ts and msg_ts + 2 < after_ts:
             logger.debug(
-                "[GenericAPI] inline messages 跳过旧邮件: id=%s ts=%s after=%s subject=%r",
+                "[GenericAPI] inline messages bỏ qua thư cũ: id=%s ts=%s after=%s subject=%r",
                 item.get("mail_id"), item.get("received_at"),
                 time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(after_ts)),
                 item.get("subject") or "",
@@ -623,8 +622,8 @@ def _fetch_inline_messages_page_otp(
         code = _extract_yangyang_openai_code(str(item.get("subject") or ""), str(item.get("body") or ""))
         if code:
             logger.info(
-                "[GenericAPI] inline messages 页面提取到 OTP=%s, mail_id=%s, ts=%s, subject=%r",
-                code, item.get("mail_id"), item.get("received_at"), str(item.get("subject") or "")[:80],
+                "[GenericAPI] Đã trích xuất mã xác minh từ trang inline: mail_id=%s, ts=%s, subject=%r",
+                item.get("mail_id"), item.get("received_at"), str(item.get("subject") or "")[:80],
             )
             return code, {
                 "mail_id": item.get("mail_id"),
@@ -647,7 +646,7 @@ def pick_account() -> GenericApiEmailAccount:
         )
     account = GenericApiEmailAccount(email=row["email"], code_url=row["code_url"])
     _CONTEXT_CACHE[account.email] = account
-    logger.info(f"[GenericAPI] 选中邮箱: {account.email}（DB id={row.get('id')}）")
+    logger.info(f"[GenericAPI] Đã chọn hộp thư: {account.email}（DB id={row.get('id')}）")
     return account
 
 
@@ -751,14 +750,14 @@ def fetch_latest_otp(
     best_seen_at: float = 0.0
     settle_until: float | None = None
     logger.info(
-        f"[GenericAPI] 开始轮询取码地址: {email}，"
-        f"最长 {max_wait or _email_cfg.OTP_MAX_WAIT}s, settle={settle}s"
+        f"[GenericAPI] Bắt đầu truy vấn định kỳ địa chỉ lấy mã: {email}，"
+        f" tối đa {max_wait or _email_cfg.OTP_MAX_WAIT}s, settle={settle}s"
     )
     is_yangyang = _parse_yangyang_code_url(account.code_url) is not None
     public_inbox_api_url = _public_inbox_page_api_url(account.code_url)
     if public_inbox_api_url:
         logger.info(
-            "[GenericAPI] 已识别公开收件页面，使用页面 inbox API: host=%s email=%s",
+            "[GenericAPI] Đã nhận diện trang hộp thư đến công khai， dùng inbox API: host=%s email=%s",
             urlparse(public_inbox_api_url).netloc,
             email,
         )
@@ -769,9 +768,9 @@ def fetch_latest_otp(
         routes.append(("generic_api_local_proxy", selected_proxy))
     routes.append(("direct", ""))
     logger.info(
-        "[GenericAPI] HTTP 路由：代理=%s，网络异常时%s",
+        "[GenericAPI] HTTP định tuyến：proxy=%s， khi gặp lỗi mạng sẽ %s",
         _redact_proxy_url(selected_proxy),
-        "回退直连" if selected_proxy else "使用直连",
+        "chuyển sang kết nối trực tiếp" if selected_proxy else "dùng kết nối trực tiếp",
     )
 
     attempt = 0
@@ -804,11 +803,11 @@ def fetch_latest_otp(
                     last_error = f"{type(exc).__name__}: {exc}"
                     has_fallback = route_index + 1 < len(routes)
                     logger.warning(
-                        "[GenericAPI] 页面/API 请求失败：route=%s %s: %s%s",
+                        "[GenericAPI] Trang/API  yêu cầu thất bại：route=%s %s: %s%s",
                         _redact_proxy_url(route_proxy),
                         type(exc).__name__,
                         exc,
-                        "，切换直连重试" if has_fallback else "",
+                        ", chuyển sang kết nối trực tiếp để thử lại" if has_fallback else "",
                     )
                 finally:
                     if relay is not None:
@@ -825,19 +824,19 @@ def fetch_latest_otp(
                     best_seen_at = now_seen
                     settle_until = now_seen + settle
                     logger.info(
-                        f"[GenericAPI] 首次锁定 OTP={code}, source={result_source} mail_id={yy_meta.get('mail_id')} ts={yy_meta.get('received_at')}, "
-                        f"等 {settle}s 看取码接口是否出现更新验证码..."
+                        f"[GenericAPI] Lần đầu chọn mã xác minh, source={result_source} mail_id={yy_meta.get('mail_id')} ts={yy_meta.get('received_at')}, "
+                        f"chờ {settle}s để xem giao diện lấy mã có trả về mã xác minh mới hơn không..."
                     )
                 elif code != best_otp:
                     logger.info(
-                        f"[GenericAPI] 发现更新 OTP={code}, source={result_source} mail_id={yy_meta.get('mail_id')} ts={yy_meta.get('received_at')}，"
-                        f"替换之前的 {best_otp}, 重置 settle 计时"
+                        f"[GenericAPI] Tìm thấy mã mới hơn mã xác minh, source={result_source} mail_id={yy_meta.get('mail_id')} ts={yy_meta.get('received_at')}，"
+                        f"thay thế mã trước đó, tính lại thời gian chờ settle từ đầu"
                     )
                     best_otp = code
                     best_seen_at = now_seen
                     settle_until = now_seen + settle
                 else:
-                    logger.debug(f"[GenericAPI] 取码接口仍返回候选 OTP={best_otp}")
+                    logger.debug(f"[GenericAPI] Giao diện lấy mã vẫn trả về ứng viên mã xác minh")
                 resp = None
                 text = ""
             else:
@@ -884,8 +883,8 @@ def fetch_latest_otp(
                         and float(structured_meta["msg_ts"]) + 2 < after_ts
                     ):
                         logger.warning(
-                            "[GenericAPI] latest-code 的 receivedAt 早于取码基准，"
-                            "按服务端最新邮件继续作为候选：receivedAt=%s after=%s messageId=%s",
+                            "[GenericAPI] latest-code có receivedAt sớm hơn mốc lấy mã，"
+                            " vẫn dùng thư mới nhất từ máy chủ làm ứng viên：receivedAt=%s after=%s messageId=%s",
                             structured_meta.get("received_at"),
                             time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(after_ts)),
                             (public_payload or {}).get("messageId"),
@@ -897,32 +896,32 @@ def fetch_latest_otp(
                         settle_until = now_seen + settle
                         if structured_meta:
                             logger.info(
-                                f"[GenericAPI] 首次锁定 OTP={code}, source=structured_api "
+                                f"[GenericAPI] Lần đầu chọn mã xác minh, source=structured_api "
                                 f"ts={structured_meta.get('received_at')} subject={str(structured_meta.get('subject') or '')[:80]!r}, "
-                                f"等 {settle}s 看取码接口是否出现更新验证码..."
+                                f"chờ {settle}s để xem giao diện lấy mã có trả về mã xác minh mới hơn không..."
                             )
                         else:
                             logger.info(
-                                f"[GenericAPI] 首次锁定 OTP={code}, "
-                                f"等 {settle}s 看取码接口是否出现更新验证码..."
+                                f"[GenericAPI] Lần đầu chọn mã xác minh, "
+                                f"chờ {settle}s để xem giao diện lấy mã có trả về mã xác minh mới hơn không..."
                             )
                     elif code != best_otp:
                         if structured_meta:
                             logger.info(
-                                f"[GenericAPI] 发现更新 OTP={code}, source=structured_api "
+                                f"[GenericAPI] Tìm thấy mã mới hơn mã xác minh, source=structured_api "
                                 f"ts={structured_meta.get('received_at')} subject={str(structured_meta.get('subject') or '')[:80]!r}，"
-                                f"替换之前的 {best_otp}, 重置 settle 计时"
+                                f" thay thế mã trước đó, tính lại thời gian chờ settle từ đầu"
                             )
                         else:
                             logger.info(
-                                f"[GenericAPI] 发现更新 OTP={code}，"
-                                f"替换之前的 {best_otp}, 重置 settle 计时"
+                                f"[GenericAPI] Tìm thấy mã mới hơn mã xác minh，"
+                                f" thay thế mã trước đó, tính lại thời gian chờ settle từ đầu"
                             )
                         best_otp = code
                         best_seen_at = now_seen
                         settle_until = now_seen + settle
                     else:
-                        logger.debug(f"[GenericAPI] 取码接口仍返回候选 OTP={best_otp}")
+                        logger.debug(f"[GenericAPI] Giao diện lấy mã vẫn trả về ứng viên mã xác minh")
                 else:
                     if not mailbox_mismatch:
                         if public_inbox_api_url and isinstance(public_payload, dict) and public_payload.get("code") is None:
@@ -937,26 +936,26 @@ def fetch_latest_otp(
         now = time.time()
         if best_otp and settle_until is not None and now >= settle_until:
             logger.info(
-                f"[GenericAPI] settle 完成，返回 OTP={best_otp}, "
-                f"候选锁定时间={time.strftime('%H:%M:%S', time.localtime(best_seen_at))}"
+                f"[GenericAPI] settle đã kết thúc， trả về mã xác minh, "
+                f"thời điểm chọn ứng viên={time.strftime('%H:%M:%S', time.localtime(best_seen_at))}"
             )
             return best_otp
 
         remaining = int(deadline - now)
         if best_otp and settle_until is not None:
             logger.info(
-                f"[GenericAPI] 已锁定候选 OTP={best_otp}，等 settle 中"
-                f"（剩余 settle ~{max(0, int(settle_until - now))}s, 总剩余 {remaining}s）..."
+                f"[GenericAPI] Đã chọn ứng viên mã xác minh， đang chờ hết thời gian settle "
+                f"（còn settle ~{max(0, int(settle_until - now))}s, tổng thời gian còn lại {remaining}s）..."
             )
         else:
             logger.info(
-                f"[GenericAPI] 暂未从取码接口拿到验证码，"
-                f"{interval}s 后重试（剩余 {remaining}s）..."
+                f"[GenericAPI] Chưa nhận được mã xác minh từ giao diện lấy mã，"
+                f"{interval}s nữa sẽ thử lại（còn {remaining}s）..."
             )
         time.sleep(interval)
 
     if best_otp:
-        logger.warning(f"[GenericAPI] 总超时但已有候选，返回 OTP={best_otp}")
+        logger.warning(f"[GenericAPI] Đã hết thời gian chờ nhưng đã có ứng viên， trả về mã xác minh")
         return best_otp
 
     raise GenericApiMailError(f"等待通用 API 验证码超时: {email}; {last_error}")

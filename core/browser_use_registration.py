@@ -14,12 +14,13 @@ import random
 import string
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from config import browser_use as _cfg
-from core.account_export import _post_register_dwell_seconds
+from core.registration_dwell import _post_register_dwell_seconds
 from core.browser_failure_policy import (
     account_unusable_page_code as _account_unusable_page_code,
 )
@@ -137,7 +138,7 @@ def _safe_scroll_locator(loc, *, timeout: int = 1800) -> None:
         loc.scroll_into_view_if_needed(timeout=timeout)
         return
     except Exception as exc:  # noqa: BLE001
-        logger.debug("[BrowserUse] scroll_into_view_if_needed 不稳定，使用轻量滚动兜底：%s", str(exc)[:160])
+        logger.debug("[BrowserUse] scroll_into_view_if_needed không ổn định，dùng thao tác cuộn nhẹ thay thế：%s", str(exc)[:160])
     try:
         loc.evaluate("el => { try { el.scrollIntoView({block:'center', inline:'center', behavior:'instant'}); } catch(e) {} }")
     except Exception:  # noqa: BLE001, S110
@@ -157,7 +158,7 @@ def _human_click_locator(loc, *, timeout: int = 3000) -> None:
         loc.click(timeout=timeout, delay=random.randint(80, 260))
     except Exception as exc:  # noqa: BLE001
         # Skyvern 远端页面偶发一直等待 stable；这里退一步用 force click，但仍保留前置滚动/hover/停顿。
-        logger.debug("[BrowserUse] 常规点击失败，使用 force click 兜底：%s", str(exc)[:160])
+        logger.debug("[BrowserUse] Nhấp thông thường không thành công，dùng force click thay thế：%s", str(exc)[:160])
         loc.click(timeout=timeout, delay=random.randint(80, 220), force=True)
     _human_pause(0.18, 0.5)
 
@@ -168,7 +169,7 @@ def _human_focus_for_typing(loc, *, timeout: int = 2500) -> None:
         _human_click_locator(loc, timeout=timeout)
         return
     except Exception as exc:  # noqa: BLE001
-        logger.debug("[BrowserUse] 输入框点击聚焦失败，改用 focus 聚焦继续键盘输入：%s", str(exc)[:180])
+        logger.debug("[BrowserUse] Không thể đưa tiêu điểm vào ô nhập bằng cách nhấp，dùng focus để đặt tiêu điểm rồi tiếp tục nhập bằng bàn phím：%s", str(exc)[:180])
     _safe_scroll_locator(loc, timeout=1200)
     _human_pause(0.15, 0.45)
     try:
@@ -176,7 +177,7 @@ def _human_focus_for_typing(loc, *, timeout: int = 2500) -> None:
         _human_pause(0.12, 0.35)
         return
     except Exception as exc:  # noqa: BLE001
-        logger.debug("[BrowserUse] locator.focus 失败，改用 DOM focus：%s", str(exc)[:160])
+        logger.debug("[BrowserUse] locator.focus không thành công，chuyển sang DOM focus：%s", str(exc)[:160])
     try:
         loc.evaluate("el => { try { el.scrollIntoView({block:'center', inline:'center', behavior:'instant'}); } catch(e) {} try { el.focus({preventScroll:true}); } catch(e) { el.focus && el.focus(); } }")
         _human_pause(0.12, 0.35)
@@ -243,12 +244,12 @@ class _StepTimer:
         self.label = label
         self.t0 = time.perf_counter()
         if _log_timing_enabled():
-            logger.info("[BrowserUse][耗时] %s 开始", label)
+            logger.info("[BrowserUse][Thời gian] %s bắt đầu", label)
 
     def done(self, extra: str = "") -> None:
         if _log_timing_enabled():
             cost = time.perf_counter() - self.t0
-            logger.info("[BrowserUse][耗时] %s 完成 %.2fs%s", self.label, cost, (" " + extra) if extra else "")
+            logger.info("[BrowserUse][Thời gian] %s hoàn tất sau %.2fs%s", self.label, cost, (" " + extra) if extra else "")
 
 
 
@@ -305,7 +306,7 @@ def _build_playwright_stealth(provider_prefix: str, *, label: str):
     try:
         from playwright_stealth import Stealth
     except ImportError:
-        logger.warning("[%s] 缺少 playwright-stealth；请执行: uv pip install playwright-stealth --python .venv/bin/python", label)
+        logger.warning("[%s] Thiếu playwright-stealth；hãy chạy: uv pip install playwright-stealth --python .venv/bin/python", label)
         return None
 
     return Stealth(
@@ -344,15 +345,15 @@ def _apply_cloud_browser_automation_mask(context, page, *, label: str, provider_
     try:
         stealth.apply_stealth_sync(context)
         result["playwright_stealth"] = True
-        logger.info("[%s] 已对 BrowserContext 应用 playwright-stealth", label)
+        logger.info("[%s] Đã cấu hình BrowserContext để dùng playwright-stealth", label)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("[%s] 对 BrowserContext 应用 playwright-stealth 失败：%s", label, str(exc)[:180])
+        logger.debug("[%s] Cấu hình BrowserContext để dùng playwright-stealth không thành công：%s", label, str(exc)[:180])
     try:
         stealth.apply_stealth_sync(page)
         result["playwright_stealth"] = True
-        logger.info("[%s] 已对当前 Page 应用 playwright-stealth", label)
+        logger.info("[%s] Đã cấu hình Page hiện tại để dùng playwright-stealth", label)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("[%s] 对 Page 应用 playwright-stealth 失败：%s", label, str(exc)[:180])
+        logger.debug("[%s] Cấu hình Page để dùng playwright-stealth không thành công：%s", label, str(exc)[:180])
     return result
 
 
@@ -366,7 +367,7 @@ def _post_register_dwell(page, context, *, provider_prefix: str, email: str) -> 
     seconds = _post_register_dwell_seconds()
     if seconds <= 0:
         return
-    logger.info("[%s] 注册成功后随机停留 %.1fs 再关闭连接：%s", _log_provider_label(), seconds, email)
+    logger.info("[%s] Sau khi đăng ký thành công chờ ngẫu nhiên thêm %.1fs rồi đóng kết nối：%s", _log_provider_label(), seconds, email)
     end = time.time() + seconds
     last_touch = 0.0
     while time.time() < end:
@@ -653,7 +654,7 @@ def _is_oauth_consent_like_pw(page) -> bool:
 def _click_email_entry_option_pw(page) -> bool:
     """Roxy 同款：按 DOM 技术属性点击邮箱入口，排除第三方登录，不依赖可见文字。"""
     if _is_oauth_consent_like_pw(page):
-        logger.info("[BrowserUse] 当前疑似 OAuth 授权页，跳过邮箱入口兜底点击")
+        logger.info("[BrowserUse] Có thể đang ở trang OAuth cấp quyền，bỏ qua phương án nhấp lối vào bằng email")
         return False
     try:
         result = page.evaluate(r"""
@@ -686,14 +687,14 @@ def _click_email_entry_option_pw(page) -> bool:
         }
         """) or {}
         if not isinstance(result, dict) or not result.get("ok"):
-            logger.info("[BrowserUse] 邮箱入口 DOM 兜底未命中：%s", result)
+            logger.info("[BrowserUse] Không tìm thấy lối vào bằng email qua DOM dự phòng：%s", result)
             return False
         loc = page.locator('button,a,[role="button"],input[type="button"],input[type="submit"]').nth(int(result.get("idx") or 0))
         _human_click_locator(loc, timeout=3000)
-        logger.info("[BrowserUse] 已按 DOM 属性点击邮箱入口：%s", result)
+        logger.info("[BrowserUse] Đã dùng thuộc tính DOM để nhấp lối vào bằng email：%s", result)
         return True
     except Exception as exc:  # noqa: BLE001
-        logger.info("[BrowserUse] 邮箱入口 DOM 兜底点击失败：%s: %s", type(exc).__name__, str(exc)[:180])
+        logger.info("[BrowserUse] Không nhấp được lối vào bằng email qua DOM dự phòng：%s: %s", type(exc).__name__, str(exc)[:180])
         return False
 
 
@@ -811,13 +812,13 @@ def _submit_email_step_pw(page, email: str) -> bool:
         }
         """, email) or {}
         if isinstance(result, dict) and result.get("ok"):
-            logger.info("[BrowserUse] 邮箱表单安全提交：%s", result)
+            logger.info("[BrowserUse] Gửi biểu mẫu email theo cách an toàn：%s", result)
             _human_pause(0.8, 1.4)
             _assert_not_external_idp(page, "提交邮箱后")
             return True
-        logger.warning("[BrowserUse] 邮箱安全提交未命中，回退 Enter：%s", result)
+        logger.warning("[BrowserUse] Không tìm thấy cách gửi email an toàn，dùng Enter：%s", result)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[BrowserUse] 邮箱安全提交异常，回退 Enter：%s: %s", type(exc).__name__, str(exc)[:180])
+        logger.warning("[BrowserUse] Gửi email theo cách an toàn gặp lỗi，dùng Enter：%s: %s", type(exc).__name__, str(exc)[:180])
     try:
         _human_pause(0.25, 0.65)
         page.keyboard.press("Enter")
@@ -944,7 +945,7 @@ def _submit_email_until_transition(
     current_email = str(email or "").strip()
     for attempt in range(1, max(1, attempts) + 1):
         _check_manual_stop()
-        logger.info("[BrowserUse] 提交邮箱尝试 %s/%s：%s", attempt, attempts, current_email or "页面找到输入框后分配")
+        logger.info("[BrowserUse] Lần gửi email %s/%s：%s", attempt, attempts, current_email or "sẽ cấp sau khi trang hiển thị ô nhập")
         if current_email:
             _type_email(page, current_email, timeout_ms=timeout_ms)
         else:
@@ -968,7 +969,7 @@ def _submit_email_until_transition(
                 raise RuntimeError(f"邮箱已输入但提交失败，页面={_page_url(page) or '-'} state={_email_entry_state_pw(page)}")
         _check_manual_stop()
         last_state = _wait_after_email_submit_transition(page, context=context, timeout=10 if _fast_mode() else 16)
-        logger.info("[BrowserUse] 邮箱提交后状态：%s url=%s", last_state, _page_url(page) or "-")
+        logger.info("[BrowserUse] Trạng thái sau khi gửi email：%s url=%s", last_state, _page_url(page) or "-")
         if last_state.startswith("deactivated:"):
             code = last_state.split(":", 1)[1] or "account_deactivated"
             raise AccountUnusableError(account_unusable_error_message(code), error_code=code)
@@ -977,7 +978,7 @@ def _submit_email_until_transition(
         if last_state != "email_page":
             return last_state
         if attempt < attempts:
-            logger.warning("[BrowserUse] 邮箱提交后仍停留登录页，准备重试提交：%s", _page_url(page) or "-")
+            logger.warning("[BrowserUse] Vẫn ở trang đăng nhập sau khi gửi email，chuẩn bị gửi lại：%s", _page_url(page) or "-")
     raise RuntimeError(f"邮箱提交后仍停留登录页，未触发密码/验证码页面：state={last_state} url={_page_url(page) or '-'}")
 
 
@@ -1227,7 +1228,7 @@ def _click_continue_with_password_link(page) -> bool:
         _bu_delay("navigate")
         return True
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[BrowserUse] 无法切换到注册密码页：%s: %s", type(exc).__name__, str(exc)[:180])
+        logger.warning("[BrowserUse] Không thể chuyển sang trang đặt mật khẩu đăng ký：%s: %s", type(exc).__name__, str(exc)[:180])
         return False
 
 
@@ -1255,7 +1256,7 @@ def _fill_password_if_present(page, email: str, timeout: int = 25, context=None)
                 if _is_target_closed_error(exc):
                     raise
                 if _is_transient_navigation_error(exc):
-                    logger.info("[BrowserUse] 密码页检测遇到页面跳转，稍后重试：%s", str(exc)[:140])
+                    logger.info("[BrowserUse] Trang chuyển hướng trong lúc dò trang mật khẩu，sẽ thử lại sau：%s", str(exc)[:140])
                     time.sleep(0.4 if _fast_mode() else 1.0)
                     continue
                 raise
@@ -1266,20 +1267,20 @@ def _fill_password_if_present(page, email: str, timeout: int = 25, context=None)
             code = state.split(":", 1)[1] or "account_deactivated"
             raise AccountUnusableError(account_unusable_error_message(code), error_code=code)
         if time.time() - last_log > 3:
-            logger.info("[BrowserUse] 检测密码/验证码页：state=%s url=%s", state, state_info.get("url") or "-")
+            logger.info("[BrowserUse] Dò trang mật khẩu/trang mã xác minh：state=%s url=%s", state, state_info.get("url") or "-")
             last_log = time.time()
         if state == "email_verification" and not _is_signup_password_page(page):
             if _click_continue_with_password_if_present(page) or _click_continue_with_password_link(page):
-                logger.info("[BrowserUse] 邮箱验证码页已点击“使用密码继续”：email=%s", email)
+                logger.info("[BrowserUse] Đã nhấp trên trang mã xác minh email “Tiếp tục bằng mật khẩu”：email=%s", email)
                 time.sleep(0.4 if _fast_mode() else 1.0)
                 continue
             try:
-                logger.info("[BrowserUse] 邮箱验证码页未命中按钮，直接跳转到密码页兜底：email=%s", email)
+                logger.info("[BrowserUse] Không tìm thấy nút trên trang mã xác minh email，chuyển thẳng sang trang mật khẩu：email=%s", email)
                 page.goto("https://auth.openai.com/create-account/password", wait_until="domcontentloaded", timeout=_timeout_ms(getattr(_cfg, "BROWSER_USE_NAVIGATION_TIMEOUT", 90)))
                 time.sleep(0.6 if _fast_mode() else 1.2)
                 continue
             except Exception as exc:  # noqa: BLE001
-                logger.info("[BrowserUse] 邮箱验证码页兜底跳转密码页失败：%s", str(exc)[:180])
+                logger.info("[BrowserUse] Không thể chuyển thẳng từ trang mã xác minh email sang trang mật khẩu：%s", str(exc)[:180])
                 # 不要直接退出，继续等页面自己切到密码页
                 time.sleep(0.8 if _fast_mode() else 1.5)
                 continue
@@ -1287,13 +1288,13 @@ def _fill_password_if_present(page, email: str, timeout: int = 25, context=None)
             # 提交邮箱后仍停在 /auth/login 可能只是 SPA 导航中间态；
             # 继续等待 password 页面，不能把它降级成 OTP-only。
             if _fast_mode() and time.time() - started >= 8:
-                logger.info("[BrowserUse] 尚未检测到密码页，继续等待强制密码流程：state=%s url=%s", state, state_info.get("url") or "-")
+                logger.info("[BrowserUse] Chưa thấy trang mật khẩu，tiếp tục chờ bước đặt mật khẩu bắt buộc：state=%s url=%s", state, state_info.get("url") or "-")
             time.sleep(0.15 if _fast_mode() else 0.4)
             continue
         if state == "login_password":
             raise RuntimeError(f"邮箱提交后进入登录密码页，按已注册/不可用邮箱处理并停用: url={state_info.get('url') or _page_url(page) or '-'}")
         password = _registration_password()
-        logger.info("[BrowserUse] 检测到密码页，设置密码（%s 位）：%s", len(password), email)
+        logger.info("[BrowserUse] Đã thấy trang mật khẩu，đặt mật khẩu（%s ký tự）：%s", len(password), email)
         submit_result = page.evaluate(
             r"""(password) => {
               const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
@@ -1390,11 +1391,11 @@ def _fill_password_if_present(page, email: str, timeout: int = 25, context=None)
             )
             if not filled or not clicked:
                 raise RuntimeError(f"密码页 DOM 结果无效且 locator fallback 失败：state={state_info}")
-            logger.info("[BrowserUse] 已通过 locator fallback 填写并提交密码页")
+            logger.info("[BrowserUse] Đã dùng locator fallback để điền và gửi biểu mẫu mật khẩu")
             return password
         if not submit_result.get("ok"):
             raise RuntimeError(f"密码页找不到可点击的 Continue 按钮：{submit_result} state={state_info}")
-        logger.info("[BrowserUse] 已填写并点击密码页 Continue：detail=%s", {k: v for k, v in submit_result.items() if k != "button"})
+        logger.info("[BrowserUse] Đã điền mật khẩu và nhấp nút Continue：detail=%s", {k: v for k, v in submit_result.items() if k != "button"})
         _bu_delay("form")
         wait_end = time.time() + (8 if _fast_mode() else 14)
         retried_submit = False
@@ -1402,11 +1403,11 @@ def _fill_password_if_present(page, email: str, timeout: int = 25, context=None)
             state_after = _quick_auth_state(page)
             state_name = str(state_after.get("state") or "other")
             if state_name in ("email_verification", "profile", "chatgpt"):
-                logger.info("[BrowserUse] 密码页提交后已进入后续状态：state=%s url=%s", state_name, state_after.get("url") or "-")
+                logger.info("[BrowserUse] Đã sang trạng thái tiếp theo sau khi gửi mật khẩu：state=%s url=%s", state_name, state_after.get("url") or "-")
                 return password
             if not retried_submit and state_name == "password" and time.time() > wait_end - (5 if _fast_mode() else 8):
                 retried_submit = True
-                logger.info("[BrowserUse] 密码页提交后仍未跳转，等待后重试一次 Continue/Enter：url=%s", state_after.get("url") or "-")
+                logger.info("[BrowserUse] Trang chưa chuyển hướng sau khi gửi mật khẩu，chờ rồi thử thêm một lần với Continue/Enter：url=%s", state_after.get("url") or "-")
                 _human_pause(1.2, 2.2)
                 if not _click_first(
                     page,
@@ -1621,10 +1622,10 @@ def _click_resend_otp(page) -> bool:
             }
             """
         )
-        logger.info("[BrowserUse][OTP] 非文本重发按钮探测结果：%s", result)
+        logger.info("[BrowserUse][OTP] Kết quả dò nút gửi lại không có văn bản：%s", result)
         return bool(isinstance(result, dict) and result.get("ok"))
     except Exception as exc:  # noqa: BLE001
-        logger.info("[BrowserUse][OTP] 非文本重发按钮探测失败：%s: %s", type(exc).__name__, str(exc)[:160])
+        logger.info("[BrowserUse][OTP] Không dò được nút gửi lại không có văn bản：%s: %s", type(exc).__name__, str(exc)[:160])
         return False
 
 
@@ -2109,7 +2110,7 @@ def _force_exit_profile_page(page, deadline: float) -> bool:
             if time.time() >= deadline:
                 break
             try:
-                logger.info("[BrowserUse] 资料页提交后仍未离开，强制跳转兜底：attempt=%s target=%s current=%s", attempt, target, _page_url(page) or "-")
+                logger.info("[BrowserUse] Vẫn ở trang hồ sơ sau khi gửi，buộc chuyển hướng：attempt=%s target=%s current=%s", attempt, target, _page_url(page) or "-")
                 page.goto(target, wait_until="domcontentloaded", timeout=10000)
                 _bu_delay("navigate")
                 _maybe_dismiss_chatgpt_onboarding(page)
@@ -2119,7 +2120,7 @@ def _force_exit_profile_page(page, deadline: float) -> bool:
                 if "chatgpt.com" in url and "about-you" not in url and "signup/profile" not in url and "auth.openai.com" not in url:
                     return True
             except Exception as exc:  # noqa: BLE001
-                logger.warning("[BrowserUse] 强制跳出资料页失败：%s: %s", type(exc).__name__, str(exc)[:180])
+                logger.warning("[BrowserUse] Không thể buộc rời trang hồ sơ：%s: %s", type(exc).__name__, str(exc)[:180])
         time.sleep(0.8 if _fast_mode() else 1.2)
     return False
 
@@ -2149,10 +2150,10 @@ def _complete_profile_page(page, name: str, birthday: str, timeout: int = 60) ->
         _check_manual_stop()
         url = _page_url(page).lower()
         if "chatgpt.com" in url and "auth.openai.com" not in url and "about-you" not in url and "signup/profile" not in url:
-            logger.info("[BrowserUse] 已离开资料页并进入 ChatGPT：%s", _page_url(page))
+            logger.info("[BrowserUse] Đã rời trang hồ sơ và vào ChatGPT：%s", _page_url(page))
             return True
         if _has_chatgpt_access_token(page):
-            logger.info("[BrowserUse] 资料页提交后已检测到 accessToken")
+            logger.info("[BrowserUse] Sau khi gửi hồ sơ đã phát hiện accessToken")
             return True
 
         body = ""
@@ -2167,14 +2168,14 @@ def _complete_profile_page(page, name: str, birthday: str, timeout: int = 60) ->
 
         if looks_profile:
             if not submitted:
-                logger.info("[BrowserUse] 资料页：填写/提交昵称生日 url=%s", _page_url(page) or "-")
+                logger.info("[BrowserUse] Trang hồ sơ：điền/gửi tên hiển thị và ngày sinh url=%s", _page_url(page) or "-")
                 info = _human_complete_profile(page, name, birthday)
                 last_info = info
-                logger.info("[BrowserUse] 资料页人工化提交结果：%s", str(info)[:900])
+                logger.info("[BrowserUse] Kết quả gửi hồ sơ bằng thao tác mô phỏng người dùng：%s", str(info)[:900])
                 if not info.get("submitted"):
                     js_info = _js_complete_profile(page, name, birthday)
                     last_info = {"human": info, "js": js_info}
-                    logger.info("[BrowserUse] 资料页 JS 兜底提交结果：%s", str(js_info)[:900])
+                    logger.info("[BrowserUse] Gửi hồ sơ bằng JS theo cách dự phòng cho kết quả：%s", str(js_info)[:900])
                     submitted = bool(js_info.get("submitted") or submitted)
                 else:
                     submitted = True
@@ -2184,7 +2185,7 @@ def _complete_profile_page(page, name: str, birthday: str, timeout: int = 60) ->
                     post_submit_hard_exit_at = time.time() + 20
                 _bu_delay("form")
             elif time.time() - last_log > 2:
-                logger.info("[BrowserUse] 资料页已提交，等待短暂跳转/准备取 AT：url=%s", _page_url(page) or "-")
+                logger.info("[BrowserUse] Đã gửi hồ sơ，chờ chuyển hướng trong giây lát/chuẩn bị lấy AT：url=%s", _page_url(page) or "-")
                 last_log = time.time()
 
             if submitted and post_submit_hard_exit_at and time.time() >= post_submit_hard_exit_at:
@@ -2196,10 +2197,10 @@ def _complete_profile_page(page, name: str, birthday: str, timeout: int = 60) ->
                     ),
                 )
                 if delayed_error:
-                    logger.error("[BrowserUse] about-you 提交被服务端拒绝（延迟渲染）：%s", delayed_error)
+                    logger.error("[BrowserUse] about-you bị máy chủ từ chối khi gửi（hiển thị trễ）：%s", delayed_error)
                     raise RuntimeError(_profile_submission_failure_message(delayed_error))
                 if _force_exit_profile_page(page, min(end, time.time() + (8 if _fast_mode() else 12))):
-                    logger.info("[BrowserUse] 资料页提交后已通过强制跳转退出：%s", _page_url(page) or "-")
+                    logger.info("[BrowserUse] Đã buộc rời trang hồ sơ sau khi gửi：%s", _page_url(page) or "-")
                     return True
                 break
             time.sleep(0.35 if _fast_mode() else 0.8)
@@ -2207,12 +2208,12 @@ def _complete_profile_page(page, name: str, birthday: str, timeout: int = 60) ->
 
         if submitted:
             if _has_chatgpt_access_token(page):
-                logger.info("[BrowserUse] 资料页提交后已检测到 accessToken")
+                logger.info("[BrowserUse] Sau khi gửi hồ sơ đã phát hiện accessToken")
                 return True
             if post_submit_hard_exit_at is None:
                 post_submit_hard_exit_at = time.time() + 20
             if time.time() - last_log > 2:
-                logger.info("[BrowserUse] 资料页已提交，等待登录态同步：url=%s", _page_url(page) or "-")
+                logger.info("[BrowserUse] Đã gửi hồ sơ，chờ đồng bộ trạng thái đăng nhập：url=%s", _page_url(page) or "-")
                 last_log = time.time()
             if time.time() >= post_submit_hard_exit_at:
                 # 强制跳出前最后轮询一次迟到渲染的提交错误（如 user_already_exists）。
@@ -2223,17 +2224,17 @@ def _complete_profile_page(page, name: str, birthday: str, timeout: int = 60) ->
                     ),
                 )
                 if delayed_error:
-                    logger.error("[BrowserUse] about-you 提交被服务端拒绝（延迟渲染）：%s", delayed_error)
+                    logger.error("[BrowserUse] about-you bị máy chủ từ chối khi gửi（hiển thị trễ）：%s", delayed_error)
                     raise RuntimeError(_profile_submission_failure_message(delayed_error))
                 if _force_exit_profile_page(page, min(end, time.time() + (8 if _fast_mode() else 12))):
-                    logger.info("[BrowserUse] 资料页提交后已通过强制跳转退出：%s", _page_url(page) or "-")
+                    logger.info("[BrowserUse] Đã buộc rời trang hồ sơ sau khi gửi：%s", _page_url(page) or "-")
                     return True
                 break
             time.sleep(0.35 if _fast_mode() else 0.8)
             continue
 
         if time.time() - last_log > 2:
-            logger.info("[BrowserUse] 等待资料页/登录态：url=%s", _page_url(page) or "-")
+            logger.info("[BrowserUse] Đang chờ trang hồ sơ/trạng thái đăng nhập：url=%s", _page_url(page) or "-")
             last_log = time.time()
         time.sleep(0.25 if _fast_mode() else 0.6)
 
@@ -2313,7 +2314,7 @@ def _pick_live_page(context, preferred=None):
             best_rank = score
     if best is not preferred:
         logger.info(
-            "[BrowserUse] 切换到更匹配的页面：state=%s url=%s pages=%s",
+            "[BrowserUse] Chuyển sang trang phù hợp hơn：state=%s url=%s pages=%s",
             best_info.get("state") or "-",
             best_info.get("url") or "-",
             inventory,
@@ -2378,14 +2379,14 @@ def _browser_use_heartbeat(page, context=None, label: str = ""):
             if recovered is None:
                 raise RuntimeError(f"BrowserUse page.is_closed()=True{tag}；pages={_inventory()}")
             page = recovered
-            logger.info("[BrowserUse] 心跳恢复到存活页%s：url=%s", tag, _page_url(page) or "-")
+            logger.info("[BrowserUse] Đã khôi phục heartbeat trên trang còn hoạt động%s：url=%s", tag, _page_url(page) or "-")
     except Exception as exc:
         if _is_target_closed_error(exc):
             recovered = _recover_live(None)
             if recovered is None:
                 raise RuntimeError(f"BrowserUse 页面已关闭，无法继续心跳{tag}：{exc}；pages={_inventory()}") from exc
             page = recovered
-            logger.info("[BrowserUse] target 关闭后切换存活页%s：url=%s", tag, _page_url(page) or "-")
+            logger.info("[BrowserUse] target đã đóng nên chuyển sang trang còn hoạt động%s：url=%s", tag, _page_url(page) or "-")
         else:
             raise
 
@@ -2402,18 +2403,18 @@ def _browser_use_heartbeat(page, context=None, label: str = ""):
                 if recovered is None:
                     raise RuntimeError(f"BrowserUse 页面已关闭，无法继续心跳{tag}：{exc}；pages={_inventory()}") from exc
                 page = recovered
-                logger.info("[BrowserUse] evaluate 关闭后切换存活页%s：url=%s", tag, _page_url(page) or "-")
+                logger.info("[BrowserUse] evaluate bị đóng nên chuyển sang trang còn hoạt động%s：url=%s", tag, _page_url(page) or "-")
             else:
-                logger.debug("[BrowserUse] 心跳失败%s：%s", tag, str(exc)[:180])
+                logger.debug("[BrowserUse] Kiểm tra kết nối không thành công%s：%s", tag, str(exc)[:180])
     except Exception as exc:
         if _is_target_closed_error(exc):
             recovered = _recover_live(None)
             if recovered is None:
                 raise RuntimeError(f"BrowserUse 页面已关闭，无法继续心跳{tag}：{exc}；pages={_inventory()}") from exc
             page = recovered
-            logger.info("[BrowserUse] evaluate 关闭后切换存活页%s：url=%s", tag, _page_url(page) or "-")
+            logger.info("[BrowserUse] evaluate bị đóng nên chuyển sang trang còn hoạt động%s：url=%s", tag, _page_url(page) or "-")
         else:
-            logger.debug("[BrowserUse] 心跳失败%s：%s", tag, str(exc)[:180])
+            logger.debug("[BrowserUse] Kiểm tra kết nối không thành công%s：%s", tag, str(exc)[:180])
     return page
 
 
@@ -2450,7 +2451,7 @@ def _wait_for_otp_with_browser_heartbeat(
         remaining = max(1, int(deadline - time.time()))
         wait_this_round = min(slice_wait, remaining)
         logger.info(
-            "[BrowserUse][OTP] 邮箱短轮询：%s，第 %s 轮，最长 %ss（总剩余 %ss）",
+            "[BrowserUse][OTP] Thăm dò email trong khoảng ngắn：%s，lượt %s đang chạy，tối đa %ss（tổng thời gian còn lại %ss）",
             email,
             attempt,
             wait_this_round,
@@ -2475,7 +2476,7 @@ def _wait_for_otp_with_browser_heartbeat(
                 raise
             if time.time() >= deadline:
                 break
-            logger.info("[BrowserUse][OTP] 本轮未取到验证码，保持云端页面活跃后继续：%s: %s", type(exc).__name__, str(exc)[:220])
+            logger.info("[BrowserUse][OTP] Lượt này chưa lấy được mã xác minh，giữ trang trên đám mây hoạt động rồi tiếp tục：%s: %s", type(exc).__name__, str(exc)[:220])
             page = _browser_use_heartbeat(page, context=context, label=f"otp-after-{attempt}")
             time.sleep(0.5 if _fast_mode() else 1.0)
 
@@ -2559,7 +2560,7 @@ def _fetch_chatgpt_session(page, context=None, timeout: int = 120) -> dict:
         if context is not None:
             live = _pick_live_page(context, page)
             if live is not None and live is not page:
-                logger.info("[BrowserUse] 当前 page 已关闭/不可用，切换到同 context 可用页面：url=%s", _page_url(live) or "-")
+                logger.info("[BrowserUse] Đối tượng page đã đóng/không dùng được，chuyển sang trang còn hoạt động trong context hiện tại：url=%s", _page_url(live) or "-")
                 page = live
 
         url = _page_url(page).lower() if page is not None else ""
@@ -2570,7 +2571,7 @@ def _fetch_chatgpt_session(page, context=None, timeout: int = 120) -> dict:
             data = _read_chatgpt_session_via_context(context, timeout_ms=1800 if _fast_mode() else 5000)
             last = data
             if isinstance(data, dict) and data.get("accessToken"):
-                logger.info("[BrowserUse] /api/auth/session 已返回 accessToken via=context url=%s", _page_url(page) or "-")
+                logger.info("[BrowserUse] /api/auth/session đã trả về accessToken via=context url=%s", _page_url(page) or "-")
                 return data
             err = str((data or {}).get("_error") or "") if isinstance(data, dict) else ""
             if err and _is_target_closed_error(err):
@@ -2579,7 +2580,7 @@ def _fetch_chatgpt_session(page, context=None, timeout: int = 120) -> dict:
                     raise RuntimeError(f"BrowserUse context/page 已关闭，无法读取 session：{err}")
             if time.time() - last_log > 2:
                 keys = list((data or {}).keys()) if isinstance(data, dict) else type(data)
-                logger.info("[BrowserUse] 等待 accessToken via=context，url=%s keys=%s", _page_url(page) or "-", keys)
+                logger.info("[BrowserUse] Đang chờ accessToken via=context，url=%s keys=%s", _page_url(page) or "-", keys)
                 last_log = time.time()
 
         # 2) 如果已经在 chatgpt.com，再用页面内 fetch 兜底；但设置短超时。
@@ -2588,18 +2589,18 @@ def _fetch_chatgpt_session(page, context=None, timeout: int = 120) -> dict:
             data = _read_chatgpt_session_via_page(page, timeout_ms=2200 if _fast_mode() else 5000)
             last = data
             if isinstance(data, dict) and data.get("accessToken"):
-                logger.info("[BrowserUse] /api/auth/session 已返回 accessToken via=page url=%s", _page_url(page) or "-")
+                logger.info("[BrowserUse] /api/auth/session đã trả về accessToken via=page url=%s", _page_url(page) or "-")
                 return data
             err = str((data or {}).get("_error") or "") if isinstance(data, dict) else ""
             if err and _is_target_closed_error(err):
                 target_closed_count += 1
-                logger.warning("[BrowserUse] 页面 target 已关闭，尝试继续用 context 读取 session：%s", err[:180])
+                logger.warning("[BrowserUse] Đối tượng target của trang đã đóng，thử dùng context để đọc session：%s", err[:180])
                 if context is None or _pick_live_page(context) is None:
                     # 不再等到总超时；BrowserUse 远端目标没了，继续等没有意义。
                     raise RuntimeError(f"BrowserUse 页面已关闭，无法读取 session：{err}")
             elif time.time() - last_log > 2:
                 keys = list((data or {}).keys()) if isinstance(data, dict) else type(data)
-                logger.info("[BrowserUse] 等待 accessToken via=page，url=%s keys=%s", _page_url(page) or "-", keys)
+                logger.info("[BrowserUse] Đang chờ accessToken via=page，url=%s keys=%s", _page_url(page) or "-", keys)
                 last_log = time.time()
         else:
             # 资料页提交后 Skyvern 偶发不会自动跳转；到 session 阶段说明 profile 处理已经结束，
@@ -2614,7 +2615,7 @@ def _fetch_chatgpt_session(page, context=None, timeout: int = 120) -> dict:
                     proactive_opened = True
                     continue
                 if time.time() - last_log > 2:
-                    logger.info("[BrowserUse] session 阶段仍在资料页，短暂等待后将强制跳出：url=%s", _page_url(page) or "-")
+                    logger.info("[BrowserUse] session chưa đọc được vì vẫn ở trang hồ sơ，chờ một lát rồi buộc chuyển hướng：url=%s", _page_url(page) or "-")
                     last_log = time.time()
                 time.sleep(0.4 if _fast_mode() else 1.0)
                 continue
@@ -2622,7 +2623,7 @@ def _fetch_chatgpt_session(page, context=None, timeout: int = 120) -> dict:
                 first_not_chatgpt_at = time.time()
             wait_before_open = 2.0 if _fast_mode() else 8.0
             if page is not None and _fast_mode() and not proactive_opened and time.time() - first_not_chatgpt_at >= wait_before_open:
-                logger.info("[BrowserUse] 未快速自动跳转 chatgpt.com，主动打开首页读取 session：current=%s", _page_url(page) or "-")
+                logger.info("[BrowserUse] Chưa tự chuyển hướng nhanh đến chatgpt.com，chủ động mở trang chủ để đọc session：current=%s", _page_url(page) or "-")
                 try:
                     page.goto("https://chatgpt.com/", wait_until="domcontentloaded", timeout=_timeout_ms(getattr(_cfg, "BROWSER_USE_NAVIGATION_TIMEOUT", 90)))
                     proactive_opened = True
@@ -2636,7 +2637,7 @@ def _fetch_chatgpt_session(page, context=None, timeout: int = 120) -> dict:
                         if context is None or _pick_live_page(context) is None:
                             raise RuntimeError(f"BrowserUse 页面已关闭，无法主动打开 ChatGPT：{last}")
             if time.time() - last_log > 2:
-                logger.info("[BrowserUse] 等待进入 chatgpt.com 或登录态同步：url=%s", _page_url(page) or "-")
+                logger.info("[BrowserUse] Đang chờ chuyển đến chatgpt.com hoặc đồng bộ trạng thái đăng nhập：url=%s", _page_url(page) or "-")
                 last_log = time.time()
 
         time.sleep(0.45 if _fast_mode() else 2)
@@ -2657,10 +2658,8 @@ def run_browser_use_registration(
     """Run cloud registration through the shared registration orchestration."""
     from config import twofa as _twofa_cfg
     from core import db
-    from core.account_export import (
-        BrowserContextTransport,
-        setup_2fa_for_registration,
-    )
+    from core.twofa_setup import setup_2fa
+    from core.browser_transport import BrowserContextTransport
     from core.browser_registry import normalize_driver, resolve_profile_opener
     from core.codex_login_credentials import CodexLoginCredentials
     from core.registration_flow import (
@@ -2700,7 +2699,7 @@ def run_browser_use_registration(
             session_timeout=120,
             session_auto_jump_wait=15,
             warmup_after_login=True,
-            log_prefix=f"[{provider}注册]",
+            log_prefix=f"[{provider} đăng ký]",
             release_failure=True,
             raise_failure=False,
         )
@@ -2712,19 +2711,93 @@ def run_browser_use_registration(
         totp_secret = None
         twofa_status = "disabled"
         twofa_error = None
+        setup_owner = None
+        setup_generation = None
         if _twofa_cfg.ENABLE_2FA:
+            enrollment_started = False
+            account_email = result["email"]
+
+            def mark_enrollment_started() -> None:
+                nonlocal enrollment_started
+                enrollment_started = True
+
             try:
-                totp_secret = setup_2fa_for_registration(
-                    BrowserContextTransport(driver.context, driver.page),
-                    result["email"],
+                snapshot = db.get_account(account_id)
+                password = str(openai_password or "")
+                if (not isinstance(snapshot, dict)
+                    or str(snapshot.get("email") or "").strip().casefold() != account_email.strip().casefold()
+                    or str(snapshot.get("registration_password") or "") != password):
+                    raise RuntimeError("账号状态或注册密码已变化，未开始 2FA")
+                setup_owner = uuid.uuid4().hex
+                claim = db.claim_twofa_change(
+                    email=account_email, owner_id=setup_owner, expected_account_id=account_id,
+                    expected_totp_secret="", expected_generation=snapshot.get("twofa_generation"),
+                    registration_password=password, purpose="setup",
                 )
+                if not claim:
+                    raise RuntimeError("账号状态已变化或正在处理，未开始 2FA")
+                setup_generation = claim.get("generation")
+                if (claim.get("account_id") != account_id or claim.get("created") is not False
+                    or not isinstance(setup_generation, str) or not setup_generation):
+                    raise RuntimeError("无法确认 2FA 占用状态，请人工核对")
+                claimed = db.get_account(account_id)
+                if (not isinstance(claimed, dict)
+                    or str(claimed.get("email") or "").strip().casefold() != account_email.strip().casefold()
+                    or str(claimed.get("registration_password") or "") != password
+                    or claimed.get("twofa_generation") != setup_generation
+                    or claimed.get("credential_generation") != snapshot.get("credential_generation")):
+                    raise RuntimeError("账号凭证或状态已变化，未开始 2FA")
+                totp_secret = setup_2fa(
+                    BrowserContextTransport(driver.context, driver.page), account_email,
+                    reauth=True, retry_enroll=False, _on_enrollment_start=mark_enrollment_started,
+                )
+                enrollment_started = True
+                if not isinstance(totp_secret, str) or not totp_secret.strip():
+                    raise RuntimeError("2FA 结果缺少密钥，请人工核对")
+                from core.account_save_metadata import prepare_account_save_metadata
+                from core.email_provider import resolve_email_source
+
+                session_info = result.get("session_info") or {}
+                email_source = resolve_email_source(account_email)
+                metadata = prepare_account_save_metadata(account_email, email_source, {
+                    "user": session_info.get("user"), "account": session_info.get("account"),
+                    "expires": session_info.get("expires"), "cloud_provider": provider,
+                    "registration_password": password, "registration_driver": provider,
+                    "registration_name": name, "registration_birthday": birthday,
+                    "twofa_status": "active", "twofa_error": None,
+                })
+                if not db.finish_twofa_setup(
+                    account_id, owner_id=setup_owner, expected_email=account_email, expected_totp_secret="",
+                    expected_generation=setup_generation, totp_secret=totp_secret,
+                    access_token=access_token, extra=metadata["extra"], email_source=email_source,
+                    proxy_used=proxy or None, account_locale=metadata["account_locale"] or None,
+                    account_country=metadata["account_country"] or None,
+                    account_locale_source=metadata["account_locale_source"] or None,
+                    source_cdk=metadata["source_cdk"],
+                ):
+                    raise RuntimeError("2FA 已激活但无法确认保存，请人工核对")
                 twofa_status = "active"
-                db.update_account_2fa(account_id, status="active", totp_secret=totp_secret)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - preserve the checkpoint and uncertain claim.
                 twofa_status = "failed"
                 twofa_error = f"{type(exc).__name__}: {str(exc)[:300]}"
-                db.update_account_2fa(account_id, status="failed", error=twofa_error)
-                result.update({"twofa_status": twofa_status, "twofa_error": twofa_error})
+                if setup_owner and setup_generation and not enrollment_started:
+                    try:
+                        released = db.release_twofa_change(
+                            account_id, owner_id=setup_owner, expected_email=account_email,
+                            expected_totp_secret="", expected_generation=setup_generation,
+                            failure_error=twofa_error,
+                        )
+                    except Exception as release_exc:  # noqa: BLE001 - an uncertain release remains blocked.
+                        logger.warning("[%s đăng ký] Giải phóng khóa 2FA không thành công: %s", provider, type(release_exc).__name__)
+                        released = False
+                    if not released:
+                        twofa_error = "Không thể xác nhận đã giải phóng quyền giữ chỗ 2FA, hãy kiểm tra thủ công"
+                elif enrollment_started:
+                    twofa_error = "Chưa xác nhận kết quả kích hoạt hoặc lưu 2FA, hãy kiểm tra thủ công và không tự động thử lại"
+                result.update({
+                    "success": False, "totp_secret": None, "twofa_status": twofa_status,
+                    "twofa_error": twofa_error, "error": f"2FA 设置失败，账号已保存：{twofa_error}",
+                })
                 return result
         codex_result = {"status": "skipped", "ok": True, "message": "未触发"}
         try:
@@ -2763,6 +2836,40 @@ def run_browser_use_registration(
                 )["codex"]
         except Exception as exc:  # noqa: BLE001
             codex_result = {"status": "failed", "ok": False, "message": f"{type(exc).__name__}: {str(exc)[:220]}"}
+        if setup_generation:
+            try:
+                from core.account_archive import _append_batch_archive
+                from core.email_provider import mark_email_consumed
+
+                if not db.update_twofa_setup_metadata(
+                    account_id,
+                    owner_id=setup_owner,
+                    expected_email=account_email,
+                    expected_totp_secret=totp_secret,
+                    expected_generation=setup_generation,
+                    updates={"codex": codex_result},
+                ):
+                    raise RuntimeError("无法确认 2FA 后置元数据保存")
+                mark_email_consumed(account_email)
+                _append_batch_archive(
+                    row_id=account_id, email=account_email, access_token=access_token,
+                    totp_secret=totp_secret, email_source=email_source, proxy_used=proxy or None,
+                    extra={**metadata["extra"], "codex": codex_result}, batch_dir=batch_dir,
+                )
+                if not db.finalize_twofa_setup(
+                    account_id, owner_id=setup_owner, expected_email=account_email,
+                    expected_totp_secret=totp_secret, expected_generation=setup_generation,
+                ):
+                    raise RuntimeError("无法确认 2FA 最终保存")
+            except Exception as exc:  # noqa: BLE001 - retain the committed claim for reconciliation.
+                logger.error("[%s đăng ký] Lưu trữ cục bộ hoặc xác nhận cuối không thành công: %s", provider, type(exc).__name__)
+                twofa_error = "2FA đã lưu nhưng lưu trữ cục bộ hoặc xác nhận cuối thất bại, hãy kiểm tra thủ công"
+                result.update({
+                    "success": False, "partial_success": True, "totp_secret": totp_secret,
+                    "twofa_status": "active", "twofa_error": twofa_error,
+                    "codex": codex_result, "error": twofa_error,
+                })
+                return result
         result.update({
             "totp_secret": totp_secret,
             "twofa_status": twofa_status,

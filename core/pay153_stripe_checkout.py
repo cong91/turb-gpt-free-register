@@ -293,7 +293,7 @@ def create_chatgpt_order(
         http.get("https://chatgpt.com/", headers={"User-Agent": CHROME_UA,
                  "Accept-Language": "en-US,en;q=0.9"}, timeout=30)
     except Exception as e:  # noqa: BLE001
-        log(f"[order] 暖身 chatgpt.com 失败（忽略）: {e}")
+        log(f"[order] Không thể khởi tạo chatgpt.com (bỏ qua): {type(e).__name__}")
 
     try:
         resp = http.post(OPENAI_CHECKOUT_URL, json=body, headers=headers, timeout=30)
@@ -338,7 +338,7 @@ def create_order_with_fallback(
         return sid, with_promo, None
     low = (err or "").lower()
     if with_promo and any(k in low for k in ("already paid", "promo", "coupon", "not_eligible", "offer not found")):
-        log(f"[order] 带 promo 失败（{err[:80]}），回退无 promo 重试")
+        log(f"[order] Tạo đơn có promo thất bại ({type(err).__name__ if isinstance(err, Exception) else 'lỗi'}); thử lại không có promo")
         sid2, err2 = create_chatgpt_order(http, access_token, country=country, currency=currency, with_promo=False, log=log)
         if sid2:
             return sid2, False, None
@@ -369,7 +369,7 @@ def verify_pk(http, session_id: str, log: Callable[[str], None]) -> str:
                     timeout=15,
                 )
                 if getattr(resp, "status_code", 0) == 200:
-                    log(f"[stripe] publishable_key OK: {pk[:24]}…")
+                    log("[stripe] publishable_key OK")
                     return pk
                 last = f"{getattr(resp, 'status_code', '?')}: {(getattr(resp, 'text', '') or '')[:120]}"
                 break  # 非网络错误（如 400）无需重试该 pk
@@ -382,7 +382,7 @@ def verify_pk(http, session_id: str, log: Callable[[str], None]) -> str:
                     continue
                 break  # 非网络错误，换下一个 pk
     if tls_flaky and keys:
-        log(f"[stripe] pk 探测网络抖动，回退首个已知 pk（last={last[:80]}）")
+        log("[stripe] Mạng chập chờn khi dò pk; chuyển về pk đã biết đầu tiên")
         return keys[0]
     raise RuntimeError(f"无法确认 Stripe publishable_key（{last}）")
 
@@ -519,10 +519,10 @@ def fetch_elements_session(http, pk: str, session_id: str, ctx: dict, version: s
     try:
         resp = http.get(f"{STRIPE_API}/v1/elements/sessions", params=params, headers=_stripe_headers(), timeout=30)
     except Exception as e:  # noqa: BLE001
-        log(f"[stripe] elements/sessions 异常（忽略）: {e}")
+        log(f"[stripe] Lỗi elements/sessions (bỏ qua): {type(e).__name__}")
         return {}
     if getattr(resp, "status_code", 0) != 200:
-        log(f"[stripe] elements/sessions [{getattr(resp, 'status_code', '?')}]（忽略，用本地 id）")
+        log(f"[stripe] elements/sessions [{getattr(resp, 'status_code', '?')}] (bỏ qua, dùng id cục bộ)")
         return {}
     data = resp.json()
     real = data.get("session_id") or data.get("id")
@@ -592,11 +592,11 @@ def update_tax_region(http, session_id: str, pk: str, version: str, ctx: dict, b
     try:
         resp = http.post(f"{STRIPE_API}/v1/payment_pages/{session_id}", data=data, headers=_stripe_headers(), timeout=30)
     except Exception as e:  # noqa: BLE001
-        log(f"[stripe] tax_region 更新异常（忽略）: {e}")
+        log(f"[stripe] Ngoại lệ khi cập nhật tax_region (bỏ qua): {type(e).__name__}")
         return {}
     sc = getattr(resp, "status_code", 0)
     if sc != 200:
-        log(f"[stripe] tax_region 更新 [{sc}]（忽略）: {(getattr(resp, 'text', '') or '')[:160]}")
+        log(f"[stripe] Cập nhật tax_region [{sc}] (bỏ qua)")
         return {}
     try:
         data_resp = resp.json()
@@ -609,7 +609,7 @@ def update_tax_region(http, session_id: str, pk: str, version: str, ctx: dict, b
     if amount is not None:
         ctx["checkout_amount"] = amount
     tax = data_resp.get("tax") or {}
-    log(f"[stripe] tax_region 更新 ok amount={ctx.get('checkout_amount')} tax_status={tax.get('status')}")
+    log(f"[stripe] Cập nhật tax_region thành công amount={ctx.get('checkout_amount')} tax_status={tax.get('status')}")
     return data_resp
 
 
@@ -649,7 +649,7 @@ def snapshot_billing(chatgpt_http, access_token: str, session_id: str, processor
         )
         log(f"[stripe] snapshot billing: {getattr(resp, 'status_code', '?')}")
     except Exception as e:  # noqa: BLE001
-        log(f"[stripe] snapshot billing 异常（忽略）: {e}")
+        log(f"[stripe] Ngoại lệ khi snapshot billing (bỏ qua): {type(e).__name__}")
 
 
 def create_paypal_payment_method(http, pk: str, billing: dict, session_id: str, version: str, ctx: dict, log) -> str:
@@ -1037,10 +1037,10 @@ def poll_paypal_redirect_light(
             payload = {}
         redirect = extract_redirect_url(payload)
         if redirect:
-            log(f"[stripe] PayPal {stage} /poll 已取得 buyer redirect")
+            log(f"[stripe] PayPal {stage} /poll đã nhận được buyer redirect")
             return redirect
         log(
-            f"[stripe] PayPal {stage} /poll 未返回 redirect："
+            f"[stripe] PayPal {stage} /poll không trả về redirect: "
             f"state={payload.get('state') or ''}; "
             f"payment_object_status={payload.get('payment_object_status') or ''}"
         )
@@ -1069,7 +1069,7 @@ def poll_redirect_after_approve(http, pk: str, session_id: str, log, *, ctx: dic
         try:
             gr = http.get(f"{STRIPE_API}/v1/payment_pages/{session_id}", params=params, headers=_stripe_headers(), timeout=20)
         except Exception as e:  # noqa: BLE001
-            log(f"[stripe] approve 后 GET 异常: {e}")
+            log(f"[stripe] Ngoại lệ GET sau approve: {type(e).__name__}")
             time.sleep(1)
             continue
         if getattr(gr, "status_code", 0) != 200:
@@ -1094,7 +1094,7 @@ def poll_redirect_after_approve(http, pk: str, session_id: str, log, *, ctx: dic
                 + json.dumps(diagnostic, ensure_ascii=False, separators=(",", ":"))[:1600]
             )
         log(
-            f"[stripe] approve 后 poll {i + 1}: sub_state={sa} "
+            f"[stripe] poll sau approve {i + 1}: sub_state={sa} "
             f"payment_status={payment_intent.get('status') or ''} "
             f"setup_status={setup_intent.get('status') or ''} "
             f"decline_code={decline.get('decline_code') or decline.get('code') or ''} "
@@ -1183,17 +1183,17 @@ def poll_result(http, pk: str, session_id: str, log, max_attempts: int = 60) -> 
         try:
             resp = http.get(url, params=params, headers=_stripe_headers(), timeout=30)
         except Exception as e:  # noqa: BLE001
-            log(f"[stripe] poll 异常: {e}")
+            log(f"[stripe] Ngoại lệ khi poll: {type(e).__name__}")
             continue
         if getattr(resp, "status_code", 0) != 200:
             continue
         data = resp.json()
         state = data.get("state", "unknown")
         if state == "succeeded":
-            log(f"[stripe] 支付成功 state={state} status={data.get('payment_object_status')}")
+            log(f"[stripe] Thanh toán thành công state={state} status={data.get('payment_object_status')}")
             return data
         if state in ("failed", "expired", "canceled"):
-            log(f"[stripe] 支付失败 state={state}")
+            log(f"[stripe] Thanh toán thất bại state={state}")
             return data
         log(f"[stripe] poll {attempt + 1}/{max_attempts} state={state}")
     raise TimeoutError("Stripe 轮询超时")
@@ -1218,7 +1218,7 @@ def resolve_paypal_approval_url(http, redirect_url: str, log: Callable[[str], No
         try:
             resp = http.get(current, headers=headers, allow_redirects=False, timeout=30)
         except Exception as exc:  # noqa: BLE001
-            log(f"[paypal] pm-redirects 解析提示：{type(exc).__name__}")
+            log(f"[paypal] Thông báo phân tích pm-redirects: {type(exc).__name__}")
             return redirect_url
         location = str((getattr(resp, "headers", {}) or {}).get("location") or "")
         if location:
@@ -1256,7 +1256,7 @@ def stripe_to_paypal_redirect(
     payment_http = payment_http or http
     ctx_payment_country = str((payment_billing.get("address") or {}).get("country") or country).upper()
     pk = publishable_key or verify_pk(http, session_id, log)
-    log("[paypal] 第 3/7 步：Stripe init")
+    log("[paypal] Bước 3/7: khởi tạo Stripe")
     init_data, version, ctx = init_checkout(http, session_id, pk, profile, log)
     if "paypal" not in (ctx.get("payment_method_types") or []):
         raise RuntimeError(f"当前支付线路未开放 PayPal，可用方式：{', '.join(ctx.get('payment_method_types') or []) or 'card'}")
@@ -1266,14 +1266,14 @@ def stripe_to_paypal_redirect(
     initial_zero = str(initial_amount).strip() in {"0", "0.0", "0.00"}
     if apply_promo_callback and not initial_zero:
         apply_promo_callback(processor_entity)
-        log("[promo] PayPal Stage1 金额未归零，已补充优惠更新并等待 Stripe 同步")
+        log("[promo] Số tiền PayPal Stage1 chưa về 0; đã cập nhật ưu đãi bổ sung và chờ Stripe đồng bộ")
         for sync_attempt in range(6):
             time.sleep(1.5 if sync_attempt else 0.8)
             init_data, version, ctx = init_checkout(http, session_id, pk, profile, log)
             if "paypal" not in (ctx.get("payment_method_types") or []):
                 raise RuntimeError(f"应用优惠后 checkout 未开放 paypal，可用方式：{', '.join(ctx.get('payment_method_types') or []) or 'card'}")
             synced_amount = ctx.get("checkout_amount")
-            log(f"[promo] PayPal 优惠同步检查 {sync_attempt + 1}/6：amount={synced_amount}")
+            log(f"[promo] Kiểm tra đồng bộ ưu đãi PayPal {sync_attempt + 1}/6: amount={synced_amount}")
             if str(synced_amount).strip() in {"0", "0.0", "0.00"}:
                 break
         fetch_elements_session(http, pk, session_id, ctx, version, profile, log)
@@ -1291,10 +1291,10 @@ def stripe_to_paypal_redirect(
             promo_applied = str(checkout_amount).strip() in {"0", "0.0", "0.00"}
         if not promo_applied:
             raise RuntimeError(f"Plus 首月免费优惠未生效：Stripe 今日应付 amount={checkout_amount}")
-        log("[paypal] 第 4/7 步：金额校验通过，Stripe 今日应付 amount=0")
+        log("[paypal] Bước 4/7: xác minh số tiền thành công, số tiền Stripe đến hạn hôm nay amount=0")
         ctx["promo_applied"] = True
     else:
-        log(f"[paypal] 第 4/7 步：金额校验 amount={checkout_amount}")
+        log(f"[paypal] Bước 4/7: xác minh số tiền amount={checkout_amount}")
 
     # confirm 前把账单地址快照给 ChatGPT 后端（manual_approval 流程需要）
     ctx["processor_entity"] = processor_entity
@@ -1313,8 +1313,8 @@ def stripe_to_paypal_redirect(
     )
     if promotion_billing:
         log(
-            "[paypal] BR 优惠已由 checkout/update 应用；merchant 快照与 "
-            f"Stripe/PayPal 账单统一为 {(billing.get('address') or {}).get('country') or country}"
+            "[paypal] Ưu đãi BR đã được áp dụng qua checkout/update; snapshot merchant và "
+            f"hóa đơn Stripe/PayPal đều dùng {(billing.get('address') or {}).get('country') or country}"
         )
 
     # One-shot browser capture hook used to refresh Stripe.js fingerprint
@@ -1333,19 +1333,19 @@ def stripe_to_paypal_redirect(
                 json.dumps(seed, ensure_ascii=False), encoding="utf-8"
             )
             capture_flag.unlink(missing_ok=True)
-            log("[paypal] 浏览器指纹采集窗口已准备，等待 150 秒")
+            log("[paypal] Cửa sổ thu thập dấu vân tay trình duyệt đã sẵn sàng; chờ 150 giây")
             time.sleep(150)
             raise RuntimeError("PayPal 浏览器指纹采集窗口结束")
     except RuntimeError:
         raise
     except Exception as exc:  # noqa: BLE001
-        log(f"[paypal] 浏览器指纹采集钩子提示：{type(exc).__name__}")
+        log(f"[paypal] Thông báo từ hook thu thập dấu vân tay trình duyệt: {type(exc).__name__}")
 
-    log("[paypal] 第 5/7 步：创建 PayPal PaymentMethod")
+    log("[paypal] Bước 5/7: tạo PaymentMethod PayPal")
     ctx["billing"] = payment_billing
     ctx["paypal_billing_country"] = ctx_payment_country
     pm_id = create_paypal_payment_method(payment_http, pk, payment_billing, session_id, version, ctx, log)
-    log("[paypal] 第 6/7 步：confirm → approve → poll")
+    log("[paypal] Bước 6/7: confirm → approve → poll")
     # 首轮采用已创建的 pm_*，避免 inline confirm 再创建一个匿名 PayPal PM。
     # merchant approve 后直接 poll 同一个 submission。
     confirm_data = confirm_payment(
@@ -1355,7 +1355,7 @@ def stripe_to_paypal_redirect(
     redirect_url = extract_redirect_url(confirm_data)
     approved_payment_method = _find_payment_method_id(confirm_data)
     log(
-        "[stripe] 首次 inline confirm 已提取 approved submission PM="
+        "[stripe] Inline confirm đầu tiên đã lấy PaymentMethod từ approved submission="
         f"{bool(approved_payment_method)}"
     )
 
@@ -1376,7 +1376,7 @@ def stripe_to_paypal_redirect(
                 pre_approve_redirect = poll_redirect_after_approve(
                     payment_http, pk, session_id, log, ctx=ctx, max_attempts=1,
                 )
-            log(f"[stripe] manual_approval（requires_approval）→ 调 ChatGPT approve（processor_entity={pe}）…")
+            log(f"[stripe] manual_approval (requires_approval) → gọi ChatGPT approve (processor_entity={pe})...")
             if approve_callback:
                 approve_callback(pe)
             else:
@@ -1401,14 +1401,14 @@ def stripe_to_paypal_redirect(
             pathlib.Path("_confirm_dump.json").write_text(
                 json.dumps(confirm_data, ensure_ascii=False, indent=2), encoding="utf-8"
             )
-            log("[stripe] confirm 响应已 dump 到 _confirm_dump.json（供排查）")
+            log("[stripe] Phản hồi confirm đã được dump vào _confirm_dump.json để chẩn đoán")
         except Exception:  # noqa: BLE001, S110
             pass
         raise RuntimeError(f"confirm 未返回 PayPal 跳转地址: {json.dumps(confirm_data)[:300]}")
     ctx["stripe_redirect_url"] = redirect_url
     paypal_url = resolve_paypal_approval_url(payment_http, redirect_url, log)
     if paypal_url != redirect_url:
-        log(f"[paypal] 已解析 agreements/approve 链接: {paypal_url[:110]}")
+        log("[paypal] Đã phân tích liên kết agreements/approve")
     else:
-        log(f"[stripe] PayPal 跳转: {redirect_url[:120]}")
+        log("[stripe] Đã nhận được liên kết chuyển hướng PayPal")
     return paypal_url, pk, ctx

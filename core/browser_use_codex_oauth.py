@@ -13,6 +13,11 @@ from config import roxybrowser as _roxy_cfg
 from core import codex_oauth as _codex_proto
 from core import sms_provider
 from core.browser_credential_login import acknowledge_email_otp, request_email_otp
+from core.browser_login_password_choice import (
+    LoginPasswordChoiceError,
+    choose_playwright_login_password,
+    is_trusted_login_url,
+)
 from core.browser_use_client import BrowserUseClient
 from core.browser_use_registration import (
     _clear_otp_inputs,
@@ -38,6 +43,10 @@ from core.openai_auth import (
 logger = logging.getLogger(__name__)
 
 _LOG_CONTEXT = threading.local()
+_LOGIN_PASSWORD_INPUT = (
+    'input[autocomplete="current-password"]:enabled:not([readonly]), '
+    'input[type="password"]:enabled:not([readonly]):not([autocomplete="new-password"]):not([autocomplete="one-time-code"])'
+)
 
 
 def _log_provider_label() -> str:
@@ -89,12 +98,12 @@ class _StepTimer:
         self.label = label
         self.t0 = time.perf_counter()
         if _log_timing_enabled():
-            logger.info("[Codex][BrowserUse][耗时] %s 开始", label)
+            logger.info("[Codex][BrowserUse][Thời gian] %s bắt đầu", label)
 
     def done(self, extra: str = "") -> None:
         if _log_timing_enabled():
             cost = time.perf_counter() - self.t0
-            logger.info("[Codex][BrowserUse][耗时] %s 完成 %.2fs%s", self.label, cost, (" " + extra) if extra else "")
+            logger.info("[Codex][BrowserUse][Thời gian] %s hoàn tất sau %.2fs%s", self.label, cost, (" " + extra) if extra else "")
 
 
 
@@ -133,10 +142,10 @@ def _extract_callback_url_from_page(page) -> str:
         ) or []
         for url in urls:
             if _is_callback_url(str(url)):
-                logger.info("[Codex][BrowserUse] 已从页面性能记录提取 callback URL")
+                logger.info("[Codex][BrowserUse] Đã dùng bản ghi hiệu năng của trang để trích xuất callback URL")
                 return str(url)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("[Codex][BrowserUse] 提取 callback URL 失败：%s", exc)
+        logger.debug("[Codex][BrowserUse] Trích xuất callback URL không thành công：%s", exc)
     return ""
 
 
@@ -166,7 +175,7 @@ def _wait_for_callback(context, page, timeout: int | None = None) -> str:
         try:
             current = str(page.url or "")
             if current != last_url:
-                logger.debug("[Codex][BrowserUse] 当前 URL: %s", current)
+                logger.debug("[Codex][BrowserUse] Đang theo dõi URL: %s", current)
                 last_url = current
             callback = _extract_callback_url_from_context(context, page)
             if callback:
@@ -228,7 +237,7 @@ def _wait_auth_page_ready(page, timeout: int = 8) -> None:
         except Exception:  # noqa: BLE001, S110
             pass
         time.sleep(0.25 if _fast_mode() else 0.6)
-    logger.warning("[Codex][BrowserUse] 登录页等待渲染超时，最后 URL=%s", last_url or "-")
+    logger.warning("[Codex][BrowserUse] Hết thời gian chờ trang đăng nhập hiển thị，trang cuối có URL=%s", last_url or "-")
 
 
 def _visible_locator_any_frame(page, selectors: list[str], timeout_ms: int = 1000, *, sensitive: bool = False):
@@ -394,7 +403,8 @@ def _classify_credential_login_state(page) -> str:
         info = _quick_auth_state(page)
     except Exception:  # noqa: BLE001 - page errors may contain sensitive values.
         raise RuntimeError("Codex credential login state unavailable") from None
-    url = str(info.get("url") or _page_url(page) or "").lower()
+    current_url = str(info.get("url") or _page_url(page) or "")
+    url = current_url.lower()
     body = _body_snippet(page, 1600)
     if not body:
         body = str(info.get("textPreview") or "")
@@ -403,24 +413,35 @@ def _classify_credential_login_state(page) -> str:
     if dead_code:
         return f"deactivated:{dead_code}"
 
-    if _is_callback_url(url) or any(
-        marker in url for marker in ("/add-phone", "/phone-verification", "/workspace", "/consent", "localhost:1455")
-    ):
+    if _is_callback_url(current_url):
+        return "accepted"
+    if not is_trusted_login_url(current_url):
+        return "untrusted"
+    path = urlsplit(current_url).path.rstrip("/")
+    if any(marker in path.lower() for marker in ("/add-phone", "/phone-verification", "/workspace", "/consent")):
         return "accepted"
 
     if any(marker in url or marker in body for marker in ("account-chooser", "choose an account", "select an account", "continue as", "use another account")):
         return "account_chooser"
 
+    rejection_markers = ("incorrect", "invalid", "expired", "try again", "错误", "无效", "过期")
+    rejected = any(marker in body for marker in rejection_markers)
+    if _looks_mfa_challenge_page(page):
+        return "totp_invalid" if rejected else "totp"
+
     email_markers = (
         "email-verification",
         "email_otp",
         "sent a code to your email",
+        "code to your email",
         "check your inbox",
+        "mã đến email của bạn",
+        "mã tới email của bạn",
+        "kiểm tra hộp thư đến",
         "邮箱验证码",
         "電子メールに送信",
     )
-    if any(marker in url or marker in body for marker in email_markers):
-        rejected = any(marker in body for marker in ("incorrect", "invalid", "expired", "try again", "错误", "无效", "过期"))
+    if path == "/verify-email" or any(marker in url or marker in body for marker in email_markers):
         return "email_otp_invalid" if rejected else "email_otp"
 
     totp_markers = (
@@ -435,8 +456,7 @@ def _classify_credential_login_state(page) -> str:
         "認証アプリ",
     )
     is_totp = any(marker in url or marker in body for marker in totp_markers)
-    rejection_markers = ("incorrect", "invalid", "expired", "try again", "错误", "无效", "过期")
-    if is_totp and any(marker in body for marker in rejection_markers):
+    if is_totp and rejected:
         return "totp_invalid"
 
     state = str(info.get("state") or "")
@@ -462,7 +482,7 @@ def _classify_credential_login_state(page) -> str:
                 timeout_ms=500,
                 sensitive=True,
             ) is not None:
-                return "totp"
+                return "ambiguous_code"
         except Exception:  # noqa: BLE001
             logger.debug("BrowserUse credential state frame probe failed")
             continue
@@ -482,6 +502,12 @@ def _wait_for_credential_login_state(
     last_ignored = ""
     while time.time() < end:
         state = _classify_credential_login_state(page)
+        if (
+            "password" in ignored_states
+            and state in {"email_otp", "email_otp_invalid", "ambiguous_code"}
+            and _visible_locator_any_frame(page, [_LOGIN_PASSWORD_INPUT], timeout_ms=500, sensitive=True) is not None
+        ):
+            state = "password"
         if state != "unknown" and state not in ignored_states:
             return state
         if state in ignored_states:
@@ -570,7 +596,7 @@ def _login_with_credentials(page, credentials: CodexLoginCredentials, auth_url: 
     _bu_delay("navigate")
     _maybe_accept_cookies(page)
     state = _classify_credential_login_state(page)
-    if state in {"email_otp", "email_otp_invalid"}:
+    if state in {"email_otp", "email_otp_invalid", "ambiguous_code"}:
         otp_after_ts = None
     if state == "unknown":
         try:
@@ -579,6 +605,12 @@ def _login_with_credentials(page, credentials: CodexLoginCredentials, auth_url: 
             raise RuntimeError("Codex credential login email submission failed") from None
         state = _wait_for_credential_login_state(page)
 
+    if (
+        credentials.password
+        and state in {"email_otp", "email_otp_invalid", "ambiguous_code"}
+        and choose_playwright_login_password(page)
+    ):
+        state = "password"
     password_submitted = False
     email_attempts = 0
     previous_email_code = None
@@ -601,7 +633,7 @@ def _login_with_credentials(page, credentials: CodexLoginCredentials, auth_url: 
             _submit_credential_email_otp(page, code)
             ignored = {"email_otp", "email_otp_invalid"} if retrying_rejection else {"email_otp"}
             state = _wait_for_credential_login_state(page, ignored_states=ignored)
-            if state in {"accepted", "totp"} or (state == "password" and not password_submitted):
+            if state in {"accepted", "totp", "ambiguous_code"} or (state == "password" and not password_submitted):
                 acknowledge_email_otp(otp_provider, code)
                 continue
             if state == "email_otp_invalid" and email_attempts < 2:
@@ -634,43 +666,42 @@ def _login_with_credentials(page, credentials: CodexLoginCredentials, auth_url: 
             _bu_delay("form")
             state = _wait_for_credential_login_state(page, ignored_states={"password"})
             continue
-        if state == "totp" or (state == "totp_invalid" and 0 < totp_attempts < 2):
-            if totp_attempts >= 2:
-                raise _credential_login_error(state)
-            code = generate_totp_code(credentials.totp_secret, previous_code=previous_totp_code)
-            previous_totp_code = code
-            totp_attempts += 1
-            if not _fill_first_any_frame(
-                page,
-                [
-                    "input[autocomplete='one-time-code']", "input[name='code']", "input[name='otp']",
-                    "input[inputmode='numeric']", "input[type='tel']",
-                ],
-                code,
-                timeout_ms=8000,
-                sensitive=True,
-            ):
-                raise RuntimeError("Codex credential login authenticator input not found")
-            if not _click_first_any_frame(
-                page,
-                [
-                    "button[type='submit']", "input[type='submit']", "button:has-text('Continue')",
-                    "button:has-text('Verify')", "button:has-text('Submit')", "button:has-text('继续')",
-                    "button:has-text('验证')", "form button",
-                ],
-                timeout_ms=5000,
-                sensitive=True,
-            ):
-                try:
-                    page.keyboard.press("Enter")
-                except Exception:  # noqa: BLE001, S110
-                    pass
-            _bu_delay("otp_input")
-            state = _wait_for_credential_login_state(page, ignored_states={"totp"})
-            continue
-        raise _credential_login_error(state)
-
-
+        if state in {"totp", "ambiguous_code"} and totp_attempts == 0:
+            pass
+        elif state != "totp_invalid" or totp_attempts != 1:
+            raise _credential_login_error(state)
+        code = generate_totp_code(credentials.totp_secret, previous_code=previous_totp_code)
+        previous_totp_code = code
+        totp_attempts += 1
+        if not _fill_first_any_frame(
+            page,
+            [
+                "input[autocomplete='one-time-code']", "input[name='code']", "input[name='otp']",
+                "input[inputmode='numeric']", "input[type='tel']",
+            ],
+            code,
+            timeout_ms=8000,
+            sensitive=True,
+        ):
+            raise RuntimeError("Codex credential login authenticator input not found")
+        if not _click_first_any_frame(
+            page,
+            [
+                "button[type='submit']", "input[type='submit']", "button:has-text('Continue')",
+                "button:has-text('Verify')", "button:has-text('Submit')", "button:has-text('继续')",
+                "button:has-text('验证')", "form button",
+            ],
+            timeout_ms=5000,
+            sensitive=True,
+        ):
+            try:
+                page.keyboard.press("Enter")
+            except Exception:  # noqa: BLE001, S110
+                pass
+        _bu_delay("otp_input")
+        state = _wait_for_credential_login_state(page, ignored_states={"totp", "ambiguous_code"})
+        if state in {"totp", "ambiguous_code"}:
+            raise _credential_login_error("totp" if state == "totp" else state)
 
 def _click_email_entry_fast(page) -> bool:
     script = r"""
@@ -944,25 +975,77 @@ def _maybe_click_passwordless_after_email(page, email: str, timeout: int = 18) -
         try:
             if _looks_email_otp_page(page):
                 if clicked:
-                    logger.info("[Codex][BrowserUse] 一次性验证码入口已进入邮箱验证码页")
+                    logger.info("[Codex][BrowserUse] Đã vào trang xác minh email qua tùy chọn mã dùng một lần")
                 return
             if _looks_next_step_after_login(page):
                 return
             url = _page_url(page)
             if url != last_url:
-                logger.info("[Codex][BrowserUse] 提交邮箱后检测密码/OTP 跳转")
+                logger.info("[Codex][BrowserUse] Dò chuyển hướng đến trang mật khẩu/OTP sau khi gửi email")
                 last_url = url
             lower = str(url or "").lower()
             if ("/password" in lower or "auth.openai.com" in lower) and _click_passwordless_signup_if_present(page):
                 clicked = True
-                logger.info("[Codex][BrowserUse] 已点击一次性验证码入口：email=%s", email)
+                logger.info("[Codex][BrowserUse] Đã nhấp tùy chọn mã dùng một lần：email=%s", email)
                 _bu_delay("form")
                 continue
         except Exception as exc:  # noqa: BLE001
-            logger.debug("[Codex][BrowserUse] 密码页一次性验证码入口探测失败：%s", str(exc)[:140])
+            logger.debug("[Codex][BrowserUse] Không dò được tùy chọn mã dùng một lần trên trang mật khẩu：%s", str(exc)[:140])
         time.sleep(0.4)
     if clicked:
-        logger.info("[Codex][BrowserUse] 已点击一次性验证码入口，未立即检测到 OTP 页，继续后续 OTP 轮询")
+        logger.info("[Codex][BrowserUse] Đã nhấp tùy chọn mã dùng một lần，chưa thấy trang nhập OTP ngay，tiếp tục thăm dò OTP ở bước sau")
+
+
+def _legacy_login_password_form(page, *, form=None):
+    """Find one visible password field and a unique enabled submit in its form."""
+    main_frame = page.main_frame
+    current_url = _page_url(page)
+    if (
+        not is_trusted_login_url(current_url)
+        or str(main_frame.url or "") != current_url
+    ):
+        raise LoginPasswordChoiceError("Codex password form is not on a trusted login page")
+
+    fields = [
+        field for field in main_frame.query_selector_all(_LOGIN_PASSWORD_INPUT)
+        if field.is_visible() and field.is_enabled()
+    ]
+    if form is not None:
+        fields = [
+            field for field in fields
+            if field.evaluate("(el, matchedForm) => el.form === matchedForm", form)
+        ]
+    if len(fields) != 1:
+        return None
+
+    field = fields[0]
+    if form is None:
+        matched_form = field.evaluate_handle("el => el.form").as_element()
+    else:
+        matched_form = form if field.evaluate(
+            "(el, matchedForm) => el.form === matchedForm", form
+        ) else None
+    if matched_form is None:
+        return None
+    enabled = [
+        button for button in matched_form.query_selector_all(
+            'button[type="submit"], button:not([type]), input[type="submit"]'
+        )
+        if button.is_visible()
+        and button.is_enabled()
+        and button.evaluate(
+            "(el, targetForm) => el.form === targetForm && el.getAttribute('aria-disabled') !== 'true'",
+            matched_form,
+        )
+    ]
+    if len(enabled) > 1:
+        enabled = [
+            button for button in enabled
+            if button.evaluate(
+                "el => /^(continue|submit|log in|sign in)$/i.test((el.innerText || el.value || el.getAttribute('aria-label') || '').trim()) || el.getAttribute('data-dd-action-name') === 'Continue'"
+            )
+        ]
+    return field, matched_form, enabled[0] if len(enabled) == 1 else None
 
 
 def _account_password_for_email(email: str) -> str:
@@ -984,7 +1067,10 @@ def _looks_mfa_challenge_page(page) -> bool:
     if "/mfa-challenge/" in url or "/mfa-challenge" in url:
         return True
     try:
-        return bool(page.locator('form[action*="/mfa-challenge" i] input[name="code"]').count())
+        return page.locator(
+            'form[action*="/mfa-challenge" i] '
+            ':is(input[name="code"], input[autocomplete="one-time-code"], input[maxlength="6"])'
+        ).count() > 0
     except Exception:  # noqa: BLE001
         return False
 
@@ -1028,7 +1114,7 @@ def _fill_mfa_challenge_if_present(page, email: str, timeout: int = 15) -> bool:
                     page.keyboard.press("Enter")
                 except Exception:  # noqa: BLE001, S110
                     pass
-            logger.info("[Codex][BrowserUse] 已填写并提交 MFA 验证码：%s", email)
+            logger.info("[Codex][BrowserUse] Đã nhập và gửi mã MFA để xác minh：%s", email)
             wait_end = time.time() + 12
             while time.time() < wait_end:
                 if not _looks_mfa_challenge_page(page):
@@ -1036,7 +1122,7 @@ def _fill_mfa_challenge_if_present(page, email: str, timeout: int = 15) -> bool:
                 time.sleep(0.4)
             return True
         except Exception as exc:  # noqa: BLE001
-            logger.debug("[Codex][BrowserUse] MFA challenge 处理失败：%s", str(exc)[:160])
+            logger.debug("[Codex][BrowserUse] MFA challenge xử lý không thành công：%s", str(exc)[:160])
             time.sleep(0.5)
     return False
 
@@ -1049,73 +1135,141 @@ def _fill_login_password_if_present(page, email: str, timeout: int = 18) -> str 
     end = time.time() + timeout
     while time.time() < end:
         if _looks_mfa_challenge_page(page):
-            _fill_mfa_challenge_if_present(page, email, timeout=15)
-            return "next_step"
+            return None
+        current_url = _page_url(page)
+        chosen = False
         if _looks_email_otp_page(page):
-            return "email_otp"
-        if not _looks_next_step_after_login(page):
-            try:
-                if "/log-in/password" not in _page_url(page).lower():
-                    time.sleep(0.4)
-                    continue
-            except Exception:  # noqa: BLE001
-                time.sleep(0.4)
-                continue
-        ok = _fill_first(
-            page,
-            [
-                "input[type='password']",
-                "input[name*='password' i]",
-                "input[autocomplete='current-password']",
-            ],
-            password,
-            timeout_ms=8000,
-        )
-        if not ok:
-            logger.info("[Codex][BrowserUse] 登录密码页未找到输入框，继续等待")
-            time.sleep(0.5)
+            state = _classify_credential_login_state(page)
+            if state == "untrusted" or state.startswith("deactivated:"):
+                raise _credential_login_error(state)
+            if state in {"accepted", "totp", "totp_invalid"}:
+                return None
+            if not choose_playwright_login_password(page):
+                return "email_otp"
+            current_url = _page_url(page)
+            if not is_trusted_login_url(current_url):
+                raise LoginPasswordChoiceError("Codex password form is not on a trusted login page")
+            chosen = True
+        elif "/log-in/password" not in current_url.lower():
+            if _looks_next_step_after_login(page):
+                return None
+            time.sleep(0.4)
             continue
-        time.sleep(1.6)
-        if not _click_first(
-            page,
-            [
-                "button[type='submit']",
-                "button[data-dd-action-name='Continue']",
-                "button[data-login-web-auth-control='true'][type='submit']",
-                "button:has-text('Continue')",
-                "button:has-text('続行')",
-                "button:has-text('Submit')",
-                "form button",
-            ],
-            timeout_ms=5000,
-        ):
+
+        if not is_trusted_login_url(current_url):
+            raise LoginPasswordChoiceError("Codex password form is not on a trusted login page")
+        field, form, submit = None, None, None
+        while time.time() < end:
+            if _page_url(page) != current_url or not is_trusted_login_url(_page_url(page)):
+                raise LoginPasswordChoiceError("Codex password form left its trusted login page")
             try:
-                page.keyboard.press("Enter")
-            except Exception:  # noqa: BLE001, S110
-                pass
-        logger.info("[Codex][BrowserUse] 已填写并提交登录密码：%s", email)
+                target = _legacy_login_password_form(page, form=form)
+            except Exception:  # noqa: BLE001 - form diagnostics can include sensitive values.
+                target = None
+            if target is not None:
+                next_field, next_form, next_submit = target
+                if form is not None and next_form != form:
+                    raise LoginPasswordChoiceError("Codex password form changed after selecting the login method")
+                field, form = next_field, next_form
+                submit = next_submit
+            if submit is not None:
+                break
+            if chosen:
+                raise LoginPasswordChoiceError("Codex password form is unavailable after changing login method")
+            time.sleep(0.4)
+        if field is None or form is None:
+            if chosen:
+                raise LoginPasswordChoiceError("Codex password form is unavailable after changing login method")
+            return "email_otp"
+        if submit is None:
+            raise LoginPasswordChoiceError("Codex password form has no enabled submit control")
+        try:
+            if _page_url(page) != current_url or not is_trusted_login_url(_page_url(page)):
+                raise LoginPasswordChoiceError("Codex password form left its trusted login page")
+            field.fill(password, timeout=5000)
+            time.sleep(1.6)
+            if _page_url(page) != current_url or not is_trusted_login_url(_page_url(page)):
+                raise LoginPasswordChoiceError("Codex password form left its trusted login page")
+            if not field.evaluate(
+                "(el, matchedForm) => el.form === matchedForm && el.isConnected && !el.disabled && !el.readOnly",
+                form,
+            ) or not submit.evaluate(
+                "(el, matchedForm) => el.form === matchedForm && el.isConnected && !el.disabled && el.getAttribute('aria-disabled') !== 'true'",
+                form,
+            ):
+                raise LoginPasswordChoiceError("Codex password form changed before submission")
+            submit.click(timeout=5000)
+        except LoginPasswordChoiceError:
+            raise
+        except Exception:  # noqa: BLE001 - browser errors may include sensitive field content.
+            raise RuntimeError("Codex password submission failed") from None
+        logger.info("[Codex][BrowserUse] Đã gửi mật khẩu đăng nhập")
         wait_end = time.time() + 12
         while time.time() < wait_end:
             if _looks_mfa_challenge_page(page):
-                _fill_mfa_challenge_if_present(page, email, timeout=15)
+                if not _fill_mfa_challenge_if_present(page, email, timeout=15):
+                    raise RuntimeError("Codex login requires an authenticator code")
                 return "next_step"
+            try:
+                remaining_password = form.query_selector(_LOGIN_PASSWORD_INPUT)
+                if remaining_password is not None and remaining_password.is_visible() and remaining_password.is_enabled():
+                    time.sleep(0.5)
+                    continue
+            except Exception as exc:  # noqa: BLE001 - detached form handles are expected after navigation.
+                logger.debug("BrowserUse password form detached: %s", type(exc).__name__)
             if _looks_email_otp_page(page):
                 return "email_otp"
-            if not _looks_next_step_after_login(page):
-                try:
-                    if "/log-in/password" not in _page_url(page).lower():
-                        return "next_step"
-                except Exception:  # noqa: BLE001
-                    return "next_step"
+            if _looks_next_step_after_login(page):
+                return "next_step"
             time.sleep(0.5)
-        return "next_step"
+        raise RuntimeError("Codex login did not advance after password submission")
     return None
+
+
+def _prepare_legacy_login(page, email: str, timeout: int) -> bool:
+    """Handle initial sign-in and return whether the on-page email code is needed."""
+    url = _page_url(page)
+    if _is_callback_url(url):
+        return False
+    if not is_trusted_login_url(url):
+        raise RuntimeError("Codex login is not on a trusted page")
+    if not (
+        _looks_email_otp_page(page)
+        or _looks_mfa_challenge_page(page)
+        or "/log-in/password" in urlsplit(url).path
+    ):
+        if _looks_next_step_after_login(page):
+            return False
+        try:
+            _t_email = _StepTimer("填写并提交邮箱")
+            _fill_email_for_codex(page, email)
+        except RuntimeError:
+            if _looks_next_step_after_login(page):
+                return False
+            if not _looks_email_otp_page(page):
+                raise RuntimeError("Codex login email input not found") from None
+        else:
+            _t_email.done()
+            logger.info("[Codex][BrowserUse] Đã gửi địa chỉ email")
+
+    pw_result = _fill_login_password_if_present(page, email, timeout=timeout)
+    if pw_result == "next_step":
+        return False
+    state = _classify_credential_login_state(page)
+    if state == "untrusted" or state.startswith("deactivated:"):
+        raise _credential_login_error(state)
+    if state in {"totp", "totp_invalid"}:
+        if not _fill_mfa_challenge_if_present(page, email, timeout=15):
+            raise RuntimeError("Codex login requires an authenticator code")
+        return False
+    if pw_result != "email_otp" and not _looks_email_otp_page(page):
+        _maybe_click_passwordless_after_email(page, email, timeout=timeout)
+    return _looks_email_otp_page(page) or not _looks_next_step_after_login(page)
 
 
 def _fill_email_and_otp(page, email: str, otp_provider, auth_url: str, dead_tracker: dict | None = None) -> None:
     otp_after_ts = time.time()
-    logger.info("[Codex][BrowserUse] 打开授权地址")
-    logger.info("[Codex][BrowserUse] 已获取授权地址")
+    logger.info("[Codex][BrowserUse] Mở URL cấp quyền")
     _t_goto = _StepTimer("打开授权页")
     page.goto(auth_url, wait_until="domcontentloaded", timeout=_timeout_ms(getattr(_cfg, "BROWSER_USE_NAVIGATION_TIMEOUT", 90)))
     try:
@@ -1123,65 +1277,28 @@ def _fill_email_and_otp(page, email: str, otp_provider, auth_url: str, dead_trac
     except Exception:  # noqa: BLE001, S110
         pass
     _wait_auth_page_ready(page, timeout=2)
-    _t_goto.done(f"url={_page_url(page) or '-'}")
+    _t_goto.done()
     _bu_delay("navigate")
     _maybe_accept_cookies(page)
-
-    try:
-        _t_email = _StepTimer("填写并提交邮箱")
-        _fill_email_for_codex(page, email)
-        _t_email.done()
-        logger.info("[Codex][BrowserUse] 已提交邮箱：%s", email)
-        pw_result = _fill_login_password_if_present(page, email, timeout=18)
-        if pw_result == "next_step":
-            if _looks_mfa_challenge_page(page):
-                _fill_mfa_challenge_if_present(page, email, timeout=15)
-            logger.info("[Codex][BrowserUse] 账号已用密码完成登录，直接进入后续步骤")
-            return
-        if pw_result != "email_otp":
-            if _looks_mfa_challenge_page(page):
-                _fill_mfa_challenge_if_present(page, email, timeout=15)
-                logger.info("[Codex][BrowserUse] 密码后进入 MFA 验证，已完成 2FA")
-                return
-            _maybe_click_passwordless_after_email(page, email, timeout=18)
-    except Exception as exc:
-        if _looks_next_step_after_login(page):
-            logger.info("[Codex][BrowserUse] 未检测到邮箱输入框，但页面已进入后续授权步骤：%s", _current_state_for_log(page))
-            return
-        logger.error("[Codex][BrowserUse] 未检测到邮箱输入框，当前页面状态：%s", _current_state_for_log(page))
-        raise RuntimeError(f"Codex BrowserUse 授权页未出现邮箱输入框：{str(exc)[:220]}") from exc
+    if not _prepare_legacy_login(page, email, timeout=18):
+        return
+    if otp_provider is None:
+        raise RuntimeError("Codex login requires an email OTP provider")
 
     used_codes: set[str] = set()
 
-    def _restart_email_otp_flow(reason: str) -> None:
-        """Codex Auth 上直接点 resend 可能触发服务端 500；改为重开授权地址并重新提交邮箱。"""
+    def _restart_email_otp_flow(reason: str) -> bool:
+        """Reopen the existing authorization flow rather than clicking resend."""
         nonlocal otp_after_ts
-        logger.info("[Codex][BrowserUse] 重新触发邮箱 OTP：%s", reason)
+        logger.info("[Codex][BrowserUse] Yêu cầu gửi lại mã email OTP：%s", reason)
         otp_after_ts = time.time()
-        try:
-            page.goto(auth_url, wait_until="domcontentloaded", timeout=_timeout_ms(getattr(_cfg, "BROWSER_USE_NAVIGATION_TIMEOUT", 90)))
-            _bu_delay("navigate")
-            _maybe_accept_cookies(page)
-            if _looks_email_otp_page(page) or _looks_next_step_after_login(page):
-                logger.info("[Codex][BrowserUse] 重开授权后已在 OTP/下一步页面：%s", _current_state_for_log(page))
-                return
-            _fill_email_for_codex(page, email)
-            logger.info("[Codex][BrowserUse] 已重新提交邮箱触发 OTP")
-            pw_result = _fill_login_password_if_present(page, email, timeout=12)
-            if pw_result == "next_step":
-                if _looks_mfa_challenge_page(page):
-                    _fill_mfa_challenge_if_present(page, email, timeout=15)
-                logger.info("[Codex][BrowserUse] 重新提交邮箱后已用密码完成登录，进入后续步骤")
-                return
-            if pw_result != "email_otp":
-                if _looks_mfa_challenge_page(page):
-                    _fill_mfa_challenge_if_present(page, email, timeout=15)
-                    logger.info("[Codex][BrowserUse] 重新提交邮箱后进入 MFA 验证，已完成 2FA")
-                    return
-                _maybe_click_passwordless_after_email(page, email, timeout=12)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("[Codex][BrowserUse] 重新提交邮箱失败，继续按当前页面轮询：%s", str(exc)[:180])
-        _bu_delay("api")
+        page.goto(auth_url, wait_until="domcontentloaded", timeout=_timeout_ms(getattr(_cfg, "BROWSER_USE_NAVIGATION_TIMEOUT", 90)))
+        _bu_delay("navigate")
+        _maybe_accept_cookies(page)
+        needs_email_otp = _prepare_legacy_login(page, email, timeout=12)
+        if needs_email_otp:
+            _bu_delay("api")
+        return needs_email_otp
 
     for attempt in range(1, 4):
         wait_end = time.time() + 35
@@ -1189,7 +1306,7 @@ def _fill_email_and_otp(page, email: str, otp_provider, auth_url: str, dead_trac
             if any(x in _page_url(page).lower() for x in ("phone", "workspace", "consent", "localhost:1455")):
                 return
             time.sleep(0.4)
-        logger.info("[Codex][BrowserUse] 等待邮箱 OTP：%s（%s/3）", email, attempt)
+        logger.info("[Codex][BrowserUse] Đang chờ email chứa mã OTP：%s（%s/3）", email, attempt)
         _t_otp_wait = _StepTimer("等待邮箱 OTP")
         try:
             code = _wait_for_fresh_email_otp(otp_provider, email, after_ts=otp_after_ts, used_codes=used_codes, timeout=90)
@@ -1199,15 +1316,16 @@ def _fill_email_and_otp(page, email: str, otp_provider, auth_url: str, dead_trac
             if attempt >= 3:
                 raise
             logger.warning(
-                "[Codex][BrowserUse] 一直未收到邮箱 OTP，点击“重新发送电子邮件”后继续等待（下一轮 %s/3）：%s: %s",
+                "[Codex][BrowserUse] Vẫn chưa nhận được email chứa mã OTP，nhấp “Gửi lại email” rồi tiếp tục chờ（lượt tiếp theo %s/3）：%s: %s",
                 attempt + 1,
                 type(exc).__name__,
                 str(exc)[:180],
             )
-            _restart_email_otp_flow("等待验证码超时，避免点击 resend 导致 500")
+            if not _restart_email_otp_flow("等待验证码超时，避免点击 resend 导致 500"):
+                return
             continue
         used_codes.add(str(code))
-        logger.info("[Codex][BrowserUse] 邮箱 OTP 已收到")
+        logger.info("[Codex][BrowserUse] Đã nhận mã OTP qua email")
         _t_otp_submit = _StepTimer("提交邮箱 OTP")
         _clear_otp_inputs(page)
         _type_otp(page, code)
@@ -1229,7 +1347,7 @@ def _fill_email_and_otp(page, email: str, otp_provider, auth_url: str, dead_trac
         )
         outcome = _wait_after_email_submit(page, timeout=30 if _fast_mode() else 45, dead_tracker=dead_tracker)
         _t_otp_submit.done(f"state={outcome}")
-        logger.info("[Codex][BrowserUse] 邮箱 OTP 提交后状态：%s", outcome)
+        logger.info("[Codex][BrowserUse] Trạng thái sau khi gửi mã OTP qua email：%s", outcome)
         if _looks_mfa_challenge_page(page):
             _fill_mfa_challenge_if_present(page, email, timeout=15)
             return
@@ -1240,7 +1358,8 @@ def _fill_email_and_otp(page, email: str, otp_provider, auth_url: str, dead_trac
             return
         if attempt >= 3:
             raise RuntimeError("Codex 邮箱验证码连续错误/过期")
-        _restart_email_otp_flow("验证码错误/过期或页面未跳转，避免点击 resend 导致 500")
+        if not _restart_email_otp_flow("验证码错误/过期或页面未跳转，避免点击 resend 导致 500"):
+            return
 
 
 def _select_sms_channel(page) -> None:
@@ -1384,7 +1503,7 @@ def _wait_after_phone_send(page, timeout: int = 18) -> str:
         err = _phone_error_text(page)
         if err:
             reason = _codex_proto._phone_failure_reason(err) or "phone_rejected"
-            logger.warning("[Codex][BrowserUse] 手机号提交后页面错误提示 reason=%s：%s", reason, err[:240])
+            logger.warning("[Codex][BrowserUse] Trang báo lỗi sau khi gửi số điện thoại reason=%s：%s", reason, err[:240])
             return f"rejected:{reason}"
         if _has_visible_phone_code_input(page):
             return "code_page"
@@ -1392,7 +1511,7 @@ def _wait_after_phone_send(page, timeout: int = 18) -> str:
         state = f"url={url} phone_value={phone_value!r} body={_body_snippet(page, 220)!r}"
         last_state = state
         time.sleep(0.7)
-    logger.warning("[Codex][BrowserUse] 提交手机号后未确认进入短信页，最后状态：%s", last_state)
+    logger.warning("[Codex][BrowserUse] Chưa xác nhận đã vào trang mã SMS sau khi gửi số điện thoại，trạng thái cuối：%s", last_state)
     # 仍然停留在可见手机号输入框，基本就是没发出去/按钮没点中/页面拒绝但未识别。
     if _read_phone_input_value(page):
         return "still_form"
@@ -1518,7 +1637,7 @@ def _fill_phone(page, phone: str) -> str:
     phone_e164 = _phone_e164(phone)
     if not phone_e164:
         raise RuntimeError(f"手机号为空/格式无效：{phone!r}")
-    logger.info("[Codex][BrowserUse] 准备填写手机号 E.164：%s", phone_e164)
+    logger.info("[Codex][BrowserUse] Chuẩn bị nhập số điện thoại theo định dạng E.164：%s", phone_e164)
     if not _wait_phone_form_ready(page, timeout=8):
         raise RuntimeError("找不到手机号输入框；" + _current_state_for_log(page))
     selectors = [
@@ -1541,7 +1660,7 @@ def _fill_phone(page, phone: str) -> str:
     actual = _read_phone_input_value(page)
     if _phone_digits(actual) != _phone_digits(phone_e164):
         logger.warning(
-            "[Codex][BrowserUse] 手机号输入校验不一致，尝试强制重填：expected=%s actual=%r",
+            "[Codex][BrowserUse] Số điện thoại đã nhập không khớp，thử buộc nhập lại：expected=%s actual=%r",
             phone_e164,
             actual,
         )
@@ -1549,7 +1668,7 @@ def _fill_phone(page, phone: str) -> str:
         actual = _read_phone_input_value(page)
     if _phone_digits(actual) != _phone_digits(phone_e164):
         raise RuntimeError(f"手机号未正确写入页面：expected={phone_e164}, actual={actual!r}")
-    logger.info("[Codex][BrowserUse] 页面手机号输入值：%r", actual)
+    logger.info("[Codex][BrowserUse] Giá trị trong ô nhập số điện thoại：%r", actual)
 
     _select_sms_channel(page)
     if not _click_phone_continue(page):
@@ -1624,7 +1743,7 @@ def _ensure_add_phone_form(page, *, reason: str = "") -> bool:
     if _wait_phone_form_ready(page, timeout=2):
         return True
 
-    logger.info("[Codex][BrowserUse] 准备回到手机号输入页：reason=%s url=%s", reason or "retry", _page_url(page) or "-")
+    logger.info("[Codex][BrowserUse] Chuẩn bị quay về trang nhập số điện thoại：reason=%s url=%s", reason or "retry", _page_url(page) or "-")
 
     # 如果在短信验证码页，优先点击 change/back 或浏览器后退，保留 auth transaction state。
     try:
@@ -1657,9 +1776,9 @@ def _ensure_add_phone_form(page, *, reason: str = "") -> bool:
             if _wait_phone_form_ready(page, timeout=8):
                 return True
         except Exception as exc:  # noqa: BLE001
-            logger.info("[Codex][BrowserUse] 打开 add-phone 尝试 %s 失败：%s", i + 1, str(exc)[:160])
+            logger.info("[Codex][BrowserUse] Mở trang add-phone ở lần thử %s không thành công：%s", i + 1, str(exc)[:160])
 
-    logger.warning("[Codex][BrowserUse] 无法回到手机号输入页：%s", _current_state_for_log(page))
+    logger.warning("[Codex][BrowserUse] Không thể quay về trang nhập số điện thoại：%s", _current_state_for_log(page))
     return False
 
 def _do_phone_verification_if_present(page) -> None:
@@ -1674,7 +1793,7 @@ def _do_phone_verification_if_present(page) -> None:
             return
         time.sleep(0.5)
     if not _has_phone_prompt(page):
-        logger.info("[Codex][BrowserUse] 未检测到手机号验证页，跳过")
+        logger.info("[Codex][BrowserUse] Không thấy trang xác minh số điện thoại，bỏ qua")
         return
 
     http = sms_provider._http()
@@ -1687,18 +1806,18 @@ def _do_phone_verification_if_present(page) -> None:
             if not _ensure_add_phone_form(page, reason=f"attempt-{attempt}"):
                 raise RuntimeError("无法回到手机号输入页，暂不取新号")
             _t_phone_ready.done()
-            logger.info("[Codex][BrowserUse] 需要手机验证，开始取号（%s/%s）", attempt, max_retries)
+            logger.info("[Codex][BrowserUse] Cần xác minh số điện thoại，bắt đầu lấy số（%s/%s）", attempt, max_retries)
             activation_id, phone = sms_provider.acquire_number(
                 http,
                 lane_key=sms_provider.default_lane_key(),
             )
-            logger.info("[Codex][BrowserUse] 已取号：%s activation=%s", phone, activation_id)
+            logger.info("[Codex][BrowserUse] Đã lấy số điện thoại：%s activation=%s", phone, activation_id)
             _t_phone_send = _StepTimer(f"填写并提交手机号 attempt={attempt}")
             _fill_phone(page, phone)
             _bu_delay("form")
             send_state = _wait_after_phone_send(page, timeout=12 if _fast_mode() else 18)
             _t_phone_send.done(f"state={send_state}")
-            logger.info("[Codex][BrowserUse] 手机号提交后状态：%s", send_state)
+            logger.info("[Codex][BrowserUse] Trạng thái sau khi gửi số điện thoại：%s", send_state)
             if send_state == "callback":
                 return
             if send_state != "code_page":
@@ -1707,7 +1826,7 @@ def _do_phone_verification_if_present(page) -> None:
             _t_sms = _StepTimer(f"等待手机短信 attempt={attempt}")
             sms_code = sms_provider.wait_for_sms_code(activation_id, http)
             _t_sms.done()
-            logger.info("[Codex][BrowserUse] 手机 OTP 已收到")
+            logger.info("[Codex][BrowserUse] Đã nhận mã OTP qua SMS")
             _clear_otp_inputs(page)
             _type_otp(page, sms_code)
             _bu_delay("otp_input")
@@ -1717,14 +1836,14 @@ def _do_phone_verification_if_present(page) -> None:
                 timeout_ms=8000,
             )
             outcome = _wait_after_phone_otp(page, timeout=30)
-            logger.info("[Codex][BrowserUse] 手机 OTP 提交后状态：%s", outcome)
+            logger.info("[Codex][BrowserUse] Trạng thái sau khi gửi mã OTP qua SMS：%s", outcome)
             if outcome in ("accepted", "callback", "unknown"):
                 sms_provider.complete(activation_id, http)
                 return
             raise RuntimeError(f"手机验证码未通过：{outcome}")
         except Exception as exc:  # noqa: BLE001
             last_error = f"{type(exc).__name__}: {str(exc)[:220]}"
-            logger.warning("[Codex][BrowserUse] 手机验证失败（%s/%s）：%s", attempt, max_retries, last_error)
+            logger.warning("[Codex][BrowserUse] Xác minh số điện thoại không thành công（%s/%s）：%s", attempt, max_retries, last_error)
             if activation_id:
                 try:
                     sms_provider.cancel(
@@ -1856,7 +1975,7 @@ def _run_browser_use_codex_oauth_once(
             raise RuntimeError(f"[Codex][BrowserUse] 不支持的 CODEX_AUTH_URL_SOURCE={auth_source!r}")
 
         logger.info(
-            "[Codex][%s] 开始授权：%s proxyCountry=%s profileId=%s local_proxy_arg=%s",
+            "[Codex][%s] Bắt đầu cấp quyền：%s proxyCountry=%s profileId=%s local_proxy_arg=%s",
             provider_label,
             email,
             session_info.proxy_country_code or "-",
@@ -1869,7 +1988,7 @@ def _run_browser_use_codex_oauth_once(
                 browser = existing_browser
                 context = existing_context or (browser.contexts[0] if browser.contexts else browser.new_context())
                 page = existing_page or (context.pages[0] if context.pages else context.new_page())
-                logger.info("[Codex][%s] 复用注册阶段 BrowserUse session，不重新连接/创建浏览器", provider_label)
+                logger.info("[Codex][%s] Dùng lại phiên đăng ký qua BrowserUse session，không kết nối lại/tạo trình duyệt mới", provider_label)
             else:
                 _t_cdp = _StepTimer("连接 Browser Use CDP")
                 connect_kwargs = {}
@@ -1890,7 +2009,7 @@ def _run_browser_use_codex_oauth_once(
             else:
                 _login_with_credentials(page, credentials, auth_url, otp_provider=otp_provider)
             _do_phone_verification_if_present(page)
-            logger.info("[Codex][BrowserUse] 手机验证处理完成/无需处理，等待授权确认和 callback")
+            logger.info("[Codex][BrowserUse] Đã xác minh số điện thoại/không cần xác minh，chờ xác nhận cấp quyền và callback")
             _t_callback = _StepTimer("等待 consent/workspace/callback")
             if reusing_existing_session and not clear_existing_state:
                 from core.personal_info_codex import verify_cloud_identity
@@ -1901,7 +2020,7 @@ def _run_browser_use_codex_oauth_once(
                 callback_url = _finish_consent_workspace(context, page)
             _t_callback.done()
             code = proto._extract_code(callback_url, state)
-            logger.info("[Codex][BrowserUse] 已捕获 callback code")
+            logger.info("[Codex][BrowserUse] Đã nhận được callback code")
 
             from core.cloud_codex_callback import finish_cloud_codex_callback
 
@@ -1928,8 +2047,8 @@ def _run_browser_use_codex_oauth_once(
             message=message,
         )
     except Exception as exc:
-        logger.error("[Codex][BrowserUse] 授权失败：%s: %s", type(exc).__name__, exc)
-        logger.debug("[Codex][BrowserUse] 失败详情", exc_info=True)
+        logger.error("[Codex][BrowserUse] Cấp quyền không thành công：%s: %s", type(exc).__name__, exc)
+        logger.debug("[Codex][BrowserUse] Chi tiết lỗi", exc_info=True)
         return proto._codex_result(status="failed", email=email, message=f"{type(exc).__name__}: {str(exc)[:300]}")
     finally:
         keep_open = bool(getattr(_cfg, "BROWSER_USE_KEEP_BROWSER_OPEN", False))
@@ -2013,7 +2132,7 @@ def _run_browser_use_codex_oauth_impl(
     for round_no in range(1, max_rounds + 1):
         if round_no > 1:
             logger.warning(
-                "[Codex][BrowserUse] CPA callback 返回 Timeout waiting for OAuth callback，重新开启第 %s/%s 轮 Codex 授权：%s",
+                "[Codex][BrowserUse] CPA callback trả về Timeout waiting for OAuth callback，bắt đầu lại lượt %s/%s cấp quyền cho Codex từ đầu：%s",
                 round_no,
                 max_rounds,
                 email,
@@ -2065,7 +2184,7 @@ def run_browser_use_codex_oauth(
     自动触发 Codex），则切到独立线程执行，避免 sync_playwright 嵌套报错。
     """
     if _has_running_asyncio_loop() and existing_browser is None:
-        logger.info("[Codex][BrowserUse] 检测到当前线程已有 Playwright/asyncio loop，切换到隔离线程执行 Codex")
+        logger.info("[Codex][BrowserUse] Luồng hiện tại đã có Playwright/asyncio loop，chuyển sang luồng riêng để chạy Codex")
         return _run_in_isolated_thread(
             _run_browser_use_codex_oauth_impl,
             email=email,

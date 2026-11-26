@@ -91,20 +91,67 @@
     return `<span class="personal-info-plan">${escapeHtml(label)}${trial}</span>`;
   };
 
+  const canRetry = (result, mode) => {
+    if (result.retryable === false) return false;
+    if (mode === 'twofa' && result.security_cleanup_required === true) {
+      return result.retryable === true && result.security_cleanup?.status === 'failed'
+        && result.security_cleanup.retryable === true;
+    }
+    return true;
+  };
+
+  const cleanupDetail = (result) => {
+    const cleanup = result.security_cleanup;
+    if (!cleanup || typeof cleanup !== 'object') return '';
+    const count = Number.isSafeInteger(cleanup.removed_count) && cleanup.removed_count >= 0
+      ? `đã xóa ${cleanup.removed_count} passkey` : 'đã xác nhận xóa passkey';
+    const passkeys = cleanup.passkeys_removed === true ? count : 'chưa xác nhận xóa passkey';
+    const logout = cleanup.logout_all_confirmed === true ? 'đã xác nhận đăng xuất tất cả' : 'chưa xác nhận đăng xuất tất cả';
+    const outcome = cleanup.status === 'complete' ? 'Dọn bảo mật hoàn tất'
+      : cleanup.status === 'uncertain' ? 'Trạng thái dọn bảo mật chưa chắc chắn' : 'Dọn bảo mật chưa hoàn tất';
+    return `${outcome}: ${passkeys}; ${logout}.`;
+  };
+
+  const diagnosticDetail = (result, fallback) => {
+    const diagnostic = result?.diagnostic || result?.security_cleanup?.diagnostic;
+    if (!diagnostic || typeof diagnostic !== 'object') return fallback;
+    const code = String(diagnostic.code || '').trim();
+    const message = String(diagnostic.message || '').trim();
+    if (!code || !message) return fallback;
+    return `<div class="personal-info-diagnostic"><strong>${escapeHtml(message)}</strong><code>${escapeHtml(code)}</code></div>`;
+  };
+
+  const isExportableResult = (result, mode) => {
+    const state = result && (result.status || result.change_status);
+    if (state !== 'success') return false;
+    if (mode !== 'twofa') return typeAccountId(result.account_id);
+    if (typeAccountId(result.account_id) !== true || result.persisted !== true
+      || result.access_token_saved !== true || result.security_cleanup_required !== true) return false;
+    const cleanup = result.security_cleanup;
+    return cleanup && cleanup.status === 'complete'
+      && cleanup.passkeys_removed === true
+      && cleanup.logout_all_confirmed === true
+      && Number.isSafeInteger(cleanup.removed_count) && cleanup.removed_count >= 0;
+  };
+
+  const typeAccountId = (value) => Number.isSafeInteger(value) && value > 0;
+
   const renderResults = (payload, mode) => {
     const resultList = Array.isArray(payload.results) ? payload.results : [];
     if (codexResultBody) codexResultBody.innerHTML = '';
     const successfulResults = resultList.filter((result) => (result.status || result.change_status) === 'success');
+    const exportableResults = resultList.filter((result) => isExportableResult(result, mode));
     const batchDone = mode === 'twofa' || mode === 'password'
       ? ['completed', 'failed'].includes(payload.status)
       : true;
     const retryActive = mode === 'twofa' ? twofaRetryActive : mode === 'password' ? passwordRetryActive : false;
     exportBatchId = mode === 'password' ? '' : (batchDone ? String(payload.change_batch_id || '') : '');
+    const reportedExportableCount = Number.isInteger(Number(payload.exportable_count))
+      ? Math.max(0, Number(payload.exportable_count))
+      : exportableResults.length;
     exportableCount = mode === 'password' || !batchDone
       ? 0
-      : (Number.isInteger(Number(payload.exportable_count))
-        ? Math.max(0, Number(payload.exportable_count))
-        : successfulResults.length);
+      : Math.min(reportedExportableCount, exportableResults.length);
 
     submitted.textContent = String(payload.submitted ?? resultList.length);
     if (running) running.textContent = String(payload.running ?? resultList.filter((result) => result.status === 'running').length);
@@ -118,9 +165,7 @@
           status: ['failed', 'partial_failure'].includes(changeState) ? 'skipped' : 'waiting_change',
           ok: false,
         };
-        const reasonText = String(codex.reason || '').toLowerCase();
-        const skippedBeforeChange = changeState === 'failed' || changeState === 'partial_failure';
-        const skippedForRoute = codex.status === 'skipped' && !skippedBeforeChange;
+        const skippedBeforeChange = changeState === 'failed' || (changeState === 'partial_failure' && result.twofa_updated !== true);
         const mapping = codex.status === 'running' ? ['Đang đăng nhập Codex', 'is-running']
           : codex.status === 'success' ? ['Codex thành công', 'is-success']
             : codex.status === 'receipt' ? ['Codex hoàn tất (callback)', 'is-success']
@@ -150,26 +195,34 @@
         ? `${result.old_email || result.email || '-'} -> ${result.new_email || '-'}`
         : (result.email || '-');
       const planQueued = mode === 'twofa' && result.plan_check && result.plan_check.accepted && !result.plan_check.ok;
-      const detail = result.detail || result.error || result.warning || (state.className === 'is-success'
+      const detailText = result.detail || result.error || result.warning || (state.className === 'is-success'
         ? (mode === 'password' ? 'Đã đổi mật khẩu.' : planQueued ? 'Đã cập nhật dữ liệu tài khoản. Đang kiểm tra loại gói.' : 'Đã cập nhật dữ liệu tài khoản.')
         : state.className === 'is-pending' ? 'Đang chờ luồng xử lý.'
           : state.className === 'is-running' ? 'Đang xử lý.'
             : 'Không hoàn tất.');
+      const cleanupOnlyNote = mode === 'twofa' && result.rotation_skipped === true
+        ? 'Lần chạy này chỉ tiếp tục dọn bảo mật; mã 2FA đã lưu không được thay đổi.'
+        : '';
+      const detail = escapeHtml([cleanupOnlyNote, detailText].filter(Boolean).join(' '));
+      const diagnostic = mode === 'twofa' ? diagnosticDetail(result, '') : '';
+      const cleanup = mode === 'twofa' ? cleanupDetail(result) : '';
       const action = mode === 'email' ? 'Đổi email' : mode === 'password' ? 'Đổi mật khẩu' : 'Đổi 2FA';
       const rawResultIndex = Number(result.index);
       const rowIndex = Number.isInteger(rawResultIndex) && rawResultIndex >= 0 ? rawResultIndex : index;
+      const retryLabel = result.security_cleanup_required === true ? 'Thử lại dọn bảo mật' : 'Thử lại';
       const retryButton = mode === 'twofa'
-        ? `<button type="button" class="personal-info-retry" data-twofa-retry-index="${index}">Thử lại</button>`
+        ? `<button type="button" class="personal-info-retry" data-twofa-retry-index="${rowIndex}">${retryLabel}</button>`
         : `<button type="button" class="personal-info-retry" data-password-retry-index="${rowIndex}">Thử lại</button>`;
       // Khi một retry đang chạy (batch tạm về running), các row lỗi khác
       // vẫn phải giữ nút thử lại để có thể chạy song song.
       const retryAllowed = batchDone || retryActive;
-      const retryAction = retryAllowed && result.retryable !== false
+      const retryAction = retryAllowed && result.retryable !== false && canRetry(result, mode)
         && (mode === 'twofa' || mode === 'password')
         && ['is-failed', 'is-partial'].includes(state.className)
         ? retryButton
         : '<span class="personal-info-no-action">-</span>';
-      return `<tr><td>${escapeHtml(account)}</td><td>${action}</td><td><span class="personal-info-result-status ${state.className}">${state.label}</span></td><td>${planCell(result)}</td><td>${escapeHtml(detail)}</td><td>${retryAction}</td></tr>`;
+      const parts = [detail, escapeHtml(cleanup), diagnostic].filter(Boolean).join(' ');
+      return `<tr><td>${escapeHtml(account)}</td><td>${action}</td><td><span class="personal-info-result-status ${state.className}">${state.label}</span></td><td>${planCell(result)}</td><td class="wrap personal-info-result-detail">${parts}</td><td>${retryAction}</td></tr>`;
     }).join('');
     resultEmpty.hidden = resultList.length > 0;
     resultPanel.hidden = false;
@@ -177,9 +230,12 @@
     if (retryAllButton) {
       const showRetryAll = (mode === 'twofa' || mode === 'password')
         && batchDone
-        && Number(payload.failed || 0) > 0;
+        && resultList.some((result) => ['failed', 'partial_failure'].includes(result.status || result.change_status));
+      const hasRetryableRow = resultList.some((result) => (
+        ['failed', 'partial_failure'].includes(result.status || result.change_status) && canRetry(result, mode)
+      ));
       retryAllButton.hidden = !showRetryAll;
-      retryAllButton.disabled = !showRetryAll;
+      retryAllButton.disabled = !showRetryAll || !hasRetryableRow;
     }
   };
 
@@ -262,7 +318,7 @@
 
   const retryTwofaRow = async (batchId, index, button) => {
     button.disabled = true;
-    setStatus('Đang đăng nhập lại và thử lại đổi 2FA...');
+    setStatus('Đang chạy lại quy trình 2FA...');
     try {
       const credentials = document.getElementById('twofaCredentials').value.trim();
       if (!credentials) throw new Error('Hãy nhập lại danh sách tài khoản cần đổi 2FA để thử lại');
@@ -306,9 +362,8 @@
       renderResults(payload, 'twofa');
       if (!progressTimer) await pollTwofaProgress(batchId);
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Không thể thử lại các tài khoản lỗi', true);
-    } finally {
       retryAllButton.disabled = false;
+      setStatus(error instanceof Error ? error.message : 'Không thể thử lại các tài khoản lỗi', true);
     }
   };
 
@@ -397,9 +452,8 @@
       renderResults(payload, 'password');
       if (!progressTimer) await pollPasswordProgress(batchId);
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : 'Không thể thử lại các tài khoản lỗi', true);
-    } finally {
       retryAllButton.disabled = false;
+      setStatus(error instanceof Error ? error.message : 'Không thể thử lại các tài khoản lỗi', true);
     }
   };
 

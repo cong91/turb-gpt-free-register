@@ -35,22 +35,36 @@ def _open_roxy(proxy: str | None = None) -> BrowserProfileSession:
 
     client = RoxyBrowserClient()
     opened = client.open_profile(proxy=proxy)
-    driver = build_selenium_driver(opened)
-    center_browser_window(driver)
-    timeout = max(1, int(getattr(driver_config, "ROXY_SELENIUM_TIMEOUT", 90) or 90))
-    driver.set_page_load_timeout(timeout)
-    driver.set_script_timeout(
-        max(1, int(getattr(driver_config, "ROXY_SCRIPT_TIMEOUT", timeout) or timeout))
-    )
-    keep_open = bool(getattr(driver_config, "ROXY_KEEP_BROWSER_OPEN", False))
-    return BrowserProfileSession(
-        driver=driver,
-        provider="roxy",
-        timeout=timeout,
-        keep_open=keep_open,
-        _cleanup=(lambda: None) if keep_open else lambda: client.cleanup_profile(opened),
-        existing_opened=opened,
-    )
+    driver = None
+    try:
+        driver = build_selenium_driver(opened)
+        center_browser_window(driver)
+        timeout = max(1, int(getattr(driver_config, "ROXY_SELENIUM_TIMEOUT", 90) or 90))
+        driver.set_page_load_timeout(timeout)
+        driver.set_script_timeout(
+            max(1, int(getattr(driver_config, "ROXY_SCRIPT_TIMEOUT", timeout) or timeout))
+        )
+        keep_open = bool(getattr(driver_config, "ROXY_KEEP_BROWSER_OPEN", False))
+        return BrowserProfileSession(
+            driver=driver,
+            provider="roxy",
+            timeout=timeout,
+            keep_open=keep_open,
+            _cleanup=(lambda: None) if keep_open else lambda: client.cleanup_profile(opened),
+            existing_opened=opened,
+        )
+    except Exception:
+        if not bool(getattr(driver_config, "ROXY_KEEP_BROWSER_OPEN", False)):
+            if driver is not None:
+                try:
+                    driver.quit()
+                except Exception:  # noqa: BLE001 - preserve the initialization error.
+                    logger.debug("Không thể đóng driver Roxy sau lỗi khởi tạo")
+            try:
+                client.cleanup_profile(opened)
+            except Exception:  # noqa: BLE001 - preserve the initialization error.
+                logger.debug("Không thể dọn profile Roxy sau lỗi khởi tạo")
+        raise
 
 
 def _open_cloak(proxy: str | None = None) -> BrowserProfileSession:

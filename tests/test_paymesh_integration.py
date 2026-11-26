@@ -6,7 +6,7 @@ from unittest.mock import patch
 from config import email as email_config
 from config import register as register_config
 from core import app_state_db, db, registration_service
-from core.account_export import save_account_data
+from core.account_persistence import save_account_data
 from webui.app import create_app
 
 
@@ -102,7 +102,7 @@ class PaymeshIntegrationTests(unittest.TestCase):
     @patch("core.plan_check_service.enqueue_account_plan_check", return_value={"accepted": True})
     @patch("core.email_provider.mark_email_consumed", return_value=True)
     @patch("core.paymesh_mail_client.get_account_context")
-    @patch("core.account_export._append_batch_archive", return_value="batch")
+    @patch("core.account_archive._append_batch_archive", return_value="batch")
     @patch("core.db.insert_account", return_value=23)
     def test_account_export_saves_paymesh_source_card_before_consume(
         self, insert_account, _archive, get_context, mark_consumed, _enqueue

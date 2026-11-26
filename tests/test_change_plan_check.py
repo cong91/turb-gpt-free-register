@@ -27,6 +27,23 @@ def _password_item() -> PasswordChangeInput:
 
 
 class TwofaChangeLivePlanCheckTests(unittest.TestCase):
+    def setUp(self):
+        cleanup = patch(
+            "core.browser_twofa_change.twofa_change_cleanup.run_cleanup",
+            return_value={
+                "status": "complete", "passkeys_removed": True,
+                "logout_all_confirmed": True, "removed_count": 0,
+                "error": None, "retryable": False,
+            },
+        )
+        cleanup.start()
+        self.addCleanup(cleanup.stop)
+        marker = patch("core.browser_twofa_change.db.claim_twofa_change", return_value={
+            "account_id": 7, "created": False, "generation": "plan-check-generation", "access_token": "old-token",
+        })
+        marker.start()
+        self.addCleanup(marker.stop)
+
     def test_success_runs_plan_check_inside_open_browser_before_cleanup(self):
         events = []
         profile = Mock(provider="roxy")
@@ -134,9 +151,9 @@ class TwofaChangeLivePlanCheckTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertNotIn("plan_check", result)
         plan_check.assert_not_called()
-        # Mỗi attempt thất bại phải tự dọn browser ngay, không giữ để check plan.
-        self.assertEqual(profile.close.call_count, 3)
-        self.assertEqual(profile.cleanup.call_count, 3)
+        # An ambiguous failure cannot start another remote change attempt.
+        self.assertEqual(profile.close.call_count, 1)
+        self.assertEqual(profile.cleanup.call_count, 1)
 
     def test_plan_check_failure_keeps_twofa_success(self):
         profile = Mock(provider="roxy")

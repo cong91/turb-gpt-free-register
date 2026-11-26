@@ -225,6 +225,7 @@ class RoxyProfileManagerClient:
                 "forceOpen": True,
                 "headless": bool(headless),
             },
+            operation="open",
         )
         debugger_address = _extract_debugger(payload)
         if not debugger_address:

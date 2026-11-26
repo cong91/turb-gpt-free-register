@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 
 from core import db
-from core.account_export import (
+from core.chatgpt_session_auth import (
     _follow_reauth,
     _trigger_reauth,
     _validate_reauth_otp,
@@ -122,10 +122,10 @@ def _network_preflight_with_retry(
                 pass
         session = _new_fingerprint_pinned_session(email, proxy, state)
         logger.info(
-            "[查活] 会话创建完成：proxy=%s device_id=%s（网络预检第 %s/%s 次）",
-            session.proxy or "配置随机/直连", session.device_id, attempt, max_attempts,
+            "[Kiểm tra hoạt động] Đã tạo phiên：proxy=%s device_id=%s（kiểm tra mạng trước ở lần thử %s/%s hiện tại）",
+            session.proxy or "proxy cấu hình hoặc kết nối trực tiếp", session.device_id, attempt, max_attempts,
         )
-        logger.info("[查活] 指纹摘要：%s", session.fingerprint_summary_text())
+        logger.info("[Kiểm tra hoạt động] Tóm tắt dấu vân tay：%s", session.fingerprint_summary_text())
         try:
             csrf = get_csrf_token(session)
             authorize_url = signin_openai(session, csrf, email)
@@ -139,7 +139,7 @@ def _network_preflight_with_retry(
                     pass
                 raise
             logger.warning(
-                "[查活] 网络预检失败（%s/%s），重新建立会话重试：%s",
+                "[Kiểm tra hoạt động] Kiểm tra mạng trước không thành công（%s/%s），tạo lại phiên rồi thử lại：%s",
                 attempt, max_attempts, str(exc)[:200],
             )
             time.sleep(2)
@@ -263,7 +263,7 @@ def _stored_access_token(email: str) -> str:
         account = db.get_account_by_email(email)
         return str((account or {}).get("access_token") or "").strip()
     except Exception as exc:  # noqa: BLE001
-        logger.debug("[查活] 读取已有 accessToken 失败，改走备用登录链：%s: %s", type(exc).__name__, exc)
+        logger.debug("[Kiểm tra hoạt động] Đọc accessToken hiện có không thành công，chuyển sang luồng đăng nhập dự phòng：%s: %s", type(exc).__name__, exc)
         return ""
 
 
@@ -290,12 +290,12 @@ def _warm_authenticated_session(session: BrowserSession, access_token: str) -> N
     from core.chatgpt_bootstrap import authenticated_bootstrap
 
     try:
-        logger.info("[查活] 使用已有 accessToken 预热登录态...")
+        logger.info("[Kiểm tra hoạt động] Dùng accessToken hiện có để khởi động trạng thái đăng nhập...")
         authenticated_bootstrap(session, access_token, strict=False)
-        logger.info("[查活] accessToken 预热完成，继续走 reauth OTP")
+        logger.info("[Kiểm tra hoạt động] accessToken đã khởi động xong trạng thái đăng nhập，tiếp tục với reauth OTP")
     except Exception as exc:  # noqa: BLE001
         # strict=False 已经会吞掉大部分单接口错误；这里仅兜住初始化异常。
-        logger.warning("[查活] accessToken 预热失败，继续走 reauth OTP：%s: %s", type(exc).__name__, str(exc)[:180])
+        logger.warning("[Kiểm tra hoạt động] accessToken không khởi động được trạng thái đăng nhập，tiếp tục với reauth OTP：%s: %s", type(exc).__name__, str(exc)[:180])
     finally:
         _clear_optional_bootstrap_circuit(session)
 
@@ -327,7 +327,7 @@ def _validate_reauth_with_retry(
     for attempt in range(1, max_otp_attempts + 1):
         try:
             if current_otp is None:
-                logger.info("[查活] 等待重认证 OTP：%s（第 %s/%s 次）", email, attempt, max_otp_attempts)
+                logger.info("[Kiểm tra hoạt động] Đang chờ mã xác thực lại OTP：%s（lần thử %s/%s hiện tại）", email, attempt, max_otp_attempts)
                 current_otp = wait_for_otp(
                     email,
                     after_ts=otp_after_ts,
@@ -357,7 +357,7 @@ def _validate_reauth_with_retry(
             if attempt >= max_otp_attempts or not retryable_otp:
                 raise
             logger.warning(
-                "[查活] 重认证 OTP 无效/过期，重新发送后再取（%s/%s）：%s",
+                "[Kiểm tra hoạt động] Mã xác thực lại OTP không hợp lệ/đã hết hạn，gửi lại rồi lấy mã mới（%s/%s）：%s",
                 attempt,
                 max_otp_attempts,
                 str(exc)[:180],
@@ -377,21 +377,21 @@ def _login_via_reauth(
 ) -> dict:
     """按 2FA 已验证链路重新认证并刷新 ChatGPT session。"""
     auth_url = _trigger_reauth(session, email)
-    logger.info("[查活] reauth authorize URL 已获取")
+    logger.info("[Kiểm tra hoạt động] reauth authorize URL đã được lấy")
     human_delay("api")
     final_url = _follow_reauth(session, auth_url)
     dead_code = detect_account_unusable_text(final_url)
     if dead_code:
         raise AccountUnusableError(f"账号已废弃（{dead_code}）", error_code=dead_code)
     human_delay("navigate")
-    logger.info("[查活] 已跟随 reauth authorize URL，开始等待邮箱 OTP")
+    logger.info("[Kiểm tra hoạt động] Đã truy cập reauth authorize URL，bắt đầu chờ email chứa mã OTP")
     continue_url = _validate_reauth_with_retry(
         session,
         email,
         otp_after_ts,
         email_source=email_source,
     )
-    logger.info("[查活] reauth OTP 验证通过，开始交换新 token")
+    logger.info("[Kiểm tra hoạt động] reauth OTP đã được xác minh，bắt đầu đổi lấy token")
     human_delay("api")
     return _follow_continue_and_fetch(
         session,
@@ -421,7 +421,7 @@ def _login_via_email_otp(
         raise RuntimeError(f"OTP 登录成功但没有 OAuth continue_url: {validate_result}")
     if "about-you" in str(continue_url) or page_type in {"about_you", "about-you"}:
         raise RuntimeError(f"该邮箱登录后进入资料页，疑似不是完整已注册账号: page_type={page_type}, continue_url={continue_url}")
-    logger.info("[查活] 邮箱 OTP 验证完成，开始跟随 OAuth callback")
+    logger.info("[Kiểm tra hoạt động] Mã email OTP đã được xác minh，bắt đầu truy cập OAuth callback")
     return _follow_continue_and_fetch(session, continue_url, referer="https://auth.openai.com/email-verification")
 
 
@@ -437,7 +437,7 @@ def _login_via_password_or_otp(
     """优先密码登录；如进入 MFA challenge 则自动用 TOTP 完成。"""
     password = str(password or "").strip() or _account_registration_password(email)
     if not password:
-        logger.info("[查活] 未找到注册密码，继续使用邮箱 OTP：%s", email)
+        logger.info("[Kiểm tra hoạt động] Không tìm thấy mật khẩu đăng ký，tiếp tục dùng email chứa mã OTP：%s", email)
         return _login_via_email_otp(
             session,
             email,
@@ -445,7 +445,7 @@ def _login_via_password_or_otp(
             email_source=email_source,
         )
 
-    logger.info("[查活] 账号存在密码，优先走密码登录：%s", email)
+    logger.info("[Kiểm tra hoạt động] Tài khoản có mật khẩu，ưu tiên đăng nhập bằng mật khẩu：%s", email)
     password_result = _password_verify(session, password)
     continue_url = _extract_continue_url(password_result)
     page = password_result.get("page") if isinstance(password_result, dict) else {}
@@ -459,7 +459,7 @@ def _login_via_password_or_otp(
             raise RuntimeError(f"密码登录后进入 MFA 但未拿到 factor_id: {password_result}")
         if not secret:
             raise RuntimeError(f"密码登录后进入 MFA，但账号没有 totp_secret：{email}")
-        logger.info("[查活] 已进入 MFA challenge，开始提交 TOTP：%s factor_id=%s", email, factor_id)
+        logger.info("[Kiểm tra hoạt động] Đã sang bước MFA challenge，bắt đầu gửi TOTP：%s", email)
         _mfa_issue_challenge(session, factor_id)
         code = generate_totp_code(secret) if totp_secret else _account_totp_code(email)
         if not code:
@@ -475,7 +475,7 @@ def _login_via_password_or_otp(
         )
 
     if "email-verification" in continue_url or page_type in {"email_verification", "email_otp_send"}:
-        logger.info("[查活] 密码登录后仍进入邮箱 OTP，继续完成邮箱验证：%s", email)
+        logger.info("[Kiểm tra hoạt động] Sau khi đăng nhập bằng mật khẩu vẫn cần mã email OTP，tiếp tục xác minh email：%s", email)
         return _login_via_email_otp(
             session,
             email,
@@ -484,7 +484,7 @@ def _login_via_password_or_otp(
         )
 
     if continue_url:
-        logger.info("[查活] 密码登录直接给出回调地址，继续完成回调：%s", email)
+        logger.info("[Kiểm tra hoạt động] Đăng nhập bằng mật khẩu trả về ngay URL callback，tiếp tục hoàn tất callback：%s", email)
         return _follow_continue_and_fetch(session, continue_url, referer="https://auth.openai.com/log-in/password")
 
     raise RuntimeError(f"密码登录成功但没有可用 continue_url: {password_result}")
@@ -570,7 +570,7 @@ def _validate_with_retry(
     for attempt in range(1, max_otp_attempts + 1):
         try:
             if current_otp is None:
-                logger.info("[查活] 等待登录 OTP：%s（第 %s/%s 次）", email, attempt, max_otp_attempts)
+                logger.info("[Kiểm tra hoạt động] Đang chờ mã đăng nhập OTP：%s（lần thử %s/%s hiện tại）", email, attempt, max_otp_attempts)
                 wait_kwargs = {"after_ts": otp_after_ts}
                 if previous_submitted_otp:
                     wait_kwargs["before_code"] = previous_submitted_otp
@@ -581,7 +581,7 @@ def _validate_with_retry(
             last_exc = exc
             if attempt >= max_otp_attempts:
                 break
-            logger.warning("[查活] OTP 无效/过期，重新发送后再取：%s", str(exc)[:180])
+            logger.warning("[Kiểm tra hoạt động] OTP không hợp lệ/đã hết hạn，gửi lại rồi lấy mã mới：%s", str(exc)[:180])
             previous_submitted_otp = current_otp
             send_email_otp(session)
             # 以“重新发送请求完成后”为新基准，避免刚刚失败的上一封旧码再次被 after 容忍窗口命中。
@@ -593,7 +593,7 @@ def _validate_with_retry(
             if attempt >= max_otp_attempts or not _is_retryable_network_error(exc):
                 raise
             last_exc = exc
-            logger.warning("[查活] OTP 验证网络抖动，重新发送后再取（%s/%s）：%s", attempt, max_otp_attempts, str(exc)[:180])
+            logger.warning("[Kiểm tra hoạt động] OTP gặp lỗi mạng tạm thời khi xác minh，gửi lại rồi lấy mã mới（%s/%s）：%s", attempt, max_otp_attempts, str(exc)[:180])
             send_email_otp(session)
             previous_submitted_otp = current_otp
             otp_after_ts = time.time()
@@ -661,8 +661,8 @@ def check_account_liveness(
         fh.addFilter(lambda record: record.threadName == thread_name)
         root_logger.addHandler(fh)
 
-        logger.info("[查活] 日志文件：%s", path)
-        logger.info("[查活] 开始重新登录：%s", email)
+        logger.info("[Kiểm tra hoạt động] Tệp nhật ký：%s", path)
+        logger.info("[Kiểm tra hoạt động] Bắt đầu đăng nhập lại：%s", email)
         existing_access_token = _stored_access_token(email)
         has_totp = bool(_account_totp_secret(email))
         if existing_access_token and not has_totp:
@@ -670,18 +670,18 @@ def check_account_liveness(
             # reauth → 邮箱 OTP → callback。该链路不依赖容易被 CF 拦截的
             # /api/auth/providers。已开启 TOTP 的账号保留密码 → MFA 路径，
             # 避免把 MFA challenge 误当成邮箱 OTP 页面。
-            logger.info("[查活] 流程：登录态预热 → CSRF → Reauth Signin → Authorize → 邮箱 OTP → OAuth callback → Session/AT")
+            logger.info("[Kiểm tra hoạt động] Luồng：Khởi động trạng thái đăng nhập → CSRF → Reauth Signin → Authorize → Email OTP → OAuth callback → Session/AT")
             session = _new_fingerprint_pinned_session(
                 email,
                 proxy,
                 route_fingerprint_state,
             )
             logger.info(
-                "[查活] 会话创建完成：proxy=%s device_id=%s（复用2FA稳定链路）",
-                session.proxy or "直连/配置随机",
+                "[Kiểm tra hoạt động] Đã tạo phiên：proxy=%s device_id=%s（dùng lại luồng 2FA đã được xác nhận ổn định）",
+                session.proxy or "kết nối trực tiếp hoặc proxy cấu hình",
                 session.device_id,
             )
-            logger.info("[查活] 指纹摘要：%s", session.fingerprint_summary_text())
+            logger.info("[Kiểm tra hoạt động] Tóm tắt dấu vân tay：%s", session.fingerprint_summary_text())
             _warm_authenticated_session(session, existing_access_token)
             human_delay("navigate")
             session_info = _login_via_reauth(
@@ -693,7 +693,7 @@ def check_account_liveness(
         else:
             # 兼容没有本地 AT 或已开启 TOTP 的记录。providers 不是 signin 的
             # 前置依赖，备用链只执行 CSRF → Signin，避免在 providers 403 时提前终止。
-            logger.info("[查活] 流程：CSRF → Signin → Authorize → 密码/邮箱 OTP → MFA(如有) → OAuth callback → Session/AT")
+            logger.info("[Kiểm tra hoạt động] Luồng：CSRF → Signin → Authorize → Mật khẩu/email OTP → MFA(nếu có) → OAuth callback → Session/AT")
             session, authorize_url = _network_preflight_with_retry(
                 email,
                 proxy,
@@ -718,7 +718,7 @@ def check_account_liveness(
 
         user = session_info.get("user") or {}
         account = session_info.get("account") or {}
-        logger.info("[查活] 正常：%s user_id=%s plan=%s", email, user.get("id"), account.get("planType"))
+        logger.info("[Kiểm tra hoạt động] Hoạt động bình thường：%s user_id=%s plan=%s", email, user.get("id"), account.get("planType"))
         fp = _safe_fingerprint_for_account(session)
         return {
             "ok": True,
@@ -733,19 +733,19 @@ def check_account_liveness(
     except AccountUnusableError as exc:
         code = getattr(exc, "error_code", "") or detect_account_unusable_text(str(exc)) or "account_deactivated"
         message = account_unusable_message(code)
-        logger.warning("[查活] %s：%s %s", message, email, code)
+        logger.warning("[Kiểm tra hoạt động] %s：%s %s", message, email, code)
         return {"ok": False, "status": "deactivated", "checked_at": checked_at, "error": message}
     except Exception as exc:  # noqa: BLE001
         code = detect_account_unusable_text(_exception_response_text(exc)) or detect_account_unusable_text(str(exc))
         if code:
             message = account_unusable_message(code)
-            logger.warning("[查活] %s：%s %s", message, email, code)
+            logger.warning("[Kiểm tra hoạt động] %s：%s %s", message, email, code)
             return {"ok": False, "status": "deactivated", "checked_at": checked_at, "error": message}
-        logger.warning("[查活] 失败：%s %s: %s", email, type(exc).__name__, str(exc)[:260])
+        logger.warning("[Kiểm tra hoạt động] Thất bại：%s %s: %s", email, type(exc).__name__, str(exc)[:260])
         return {"ok": False, "status": "failed", "checked_at": checked_at, "error": f"{type(exc).__name__}: {str(exc)[:500]}"}
     finally:
         try:
-            logger.info("[查活] 结束：%s", email)
+            logger.info("[Kiểm tra hoạt động] Kết thúc：%s", email)
             if session is not None:
                 try:
                     session.session.close()

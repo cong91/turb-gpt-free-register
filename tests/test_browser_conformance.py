@@ -153,12 +153,18 @@ class _FakeClock:
     def time(self):
         return self.now
 
+    monotonic = time
+
     def sleep(self, seconds):
         self.now += seconds
 
 
 class _SessionDriver:
     current_url = "https://chatgpt.com/"
+    page_load_timeout = 45
+
+    def set_page_load_timeout(self, seconds):
+        self.page_load_timeout = seconds
 
     def refresh(self):
         return None
@@ -312,15 +318,15 @@ class BrowserConformanceContractTests(unittest.TestCase):
         )
 
     def test_warning_banner_http_200_contract_is_emitted_by_session_wait(self):
-        from core import registration_flow
+        from core import browser_chatgpt_session
 
         clock = _FakeClock()
         banner = {"WARNING_BANNER": "unusual activity", "_http_status": 200}
-        with patch.object(registration_flow, "_read_chatgpt_session_once", return_value=banner), \
-            patch.object(registration_flow, "_check_manual_stop"), \
-            patch.object(registration_flow, "time", clock), \
+        with patch.object(browser_chatgpt_session, "_read_chatgpt_session_once", return_value=banner), \
+            patch.object(browser_chatgpt_session, "_check_manual_stop"), \
+            patch.object(browser_chatgpt_session, "time", clock), \
             self.assertRaises(RuntimeError) as ctx:
-            registration_flow._fetch_chatgpt_session(_SessionDriver(), timeout=120)
+            browser_chatgpt_session._fetch_chatgpt_session(_SessionDriver(), timeout=120)
         message = str(ctx.exception)
         self.assertIn("WARNING_BANNER", message)
         self.assertIn("'_http_status': 200", message)

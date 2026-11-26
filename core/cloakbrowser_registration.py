@@ -3,18 +3,16 @@ from __future__ import annotations
 
 import logging
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from config import cloakbrowser as _cfg
 from config import twofa as _twofa_cfg
-from core import db
-from core.account_export import (
-    BrowserPageTransport,
-    post_register_dwell,
-    save_account_data,
-)
+from core import account_persistence, db
+from core.registration_dwell import post_register_dwell
+from core.browser_transport import BrowserPageTransport
 from core.browser_challenge import (
     browser_challenge_state as _browser_challenge_state,
 )
@@ -138,7 +136,7 @@ def _follow_signup_callback_if_present(driver, timeout: float = 15.0) -> bool:
         if callback_url:
             parsed = urlsplit(callback_url)
             logger.info(
-                "[Cloak注册] 检测到未跟随的 OAuth callback，主动完成回调：host=%s path=%s",
+                "[Cloak đăng ký] Phát hiện chưa truy cập OAuth callback，chủ động hoàn tất callback：host=%s path=%s",
                 parsed.hostname,
                 parsed.path,
             )
@@ -176,7 +174,7 @@ def _wait_for_profile_submit_transition(
         ).lower()
         if not any(marker in current_url for marker in profile_markers):
             logger.info(
-                "[Cloak注册] 资料页提交后已确认离开 profile：url=%s",
+                "[Cloak đăng ký] Đã xác nhận rời trang hồ sơ sau khi gửi profile：url=%s",
                 current_url or "-",
             )
             return True
@@ -187,7 +185,7 @@ def _wait_for_profile_submit_transition(
         if now >= next_retry_at:
             if _click_if_enabled_submit(driver):
                 logger.warning(
-                    "[Cloak注册] 资料页提交后仍停留在 profile，重试提交：url=%s",
+                    "[Cloak đăng ký] Vẫn ở trang hồ sơ sau khi gửi profile，thử gửi lại：url=%s",
                     current_url or "-",
                 )
             next_retry_at = now + max(0.5, float(retry_interval))
@@ -198,7 +196,7 @@ def _wait_for_profile_submit_transition(
         time.sleep(min(0.5, remaining))
 
     logger.warning(
-        "[Cloak注册] 资料页提交后超时仍停留在 profile，继续进入 session 兜底：snapshot=%s",
+        "[Cloak đăng ký] Đã hết thời gian chờ nhưng vẫn ở trang hồ sơ profile，chuyển sang đọc session làm phương án dự phòng：snapshot=%s",
         last_snapshot,
     )
     return False
@@ -221,7 +219,7 @@ def _complete_cloak_email_otp(
     )
     for otp_attempt in range(1, max_otp_attempts + 1):
         if current_otp is None:
-            logger.info("[Cloak注册][OTP] 等待验证码：%s（第 %s/%s 次）", email, otp_attempt, max_otp_attempts)
+            logger.info("[Cloak đăng ký][OTP] Đang chờ mã xác minh：%s（lần thử %s/%s hiện tại）", email, otp_attempt, max_otp_attempts)
             try:
                 if driver.__class__.__name__ == "BrowserSeleniumDriver":
                     # Do not consume a mailbox OTP while Cloudflare or the
@@ -237,7 +235,7 @@ def _complete_cloak_email_otp(
                 if otp_attempt >= max_otp_attempts:
                     raise
                 logger.warning(
-                    "[Cloak注册][OTP] 一直未收到验证码，点击“重新发送电子邮件”后继续等待（下一轮 %s/%s）：%s: %s",
+                    "[Cloak đăng ký][OTP] Vẫn chưa nhận được mã xác minh，nhấp “Gửi lại email” rồi tiếp tục chờ（lượt tiếp theo %s/%s）：%s: %s",
                     otp_attempt + 1,
                     max_otp_attempts,
                     type(exc).__name__,
@@ -252,7 +250,7 @@ def _complete_cloak_email_otp(
                 human_delay("api")
                 current_otp = None
                 continue
-        logger.info("[Cloak注册][OTP] 收到验证码：%s", current_otp)
+        logger.info("[Cloak đăng ký][OTP] Đã nhận được mã xác minh")
         if driver.__class__.__name__ == "BrowserSeleniumDriver":
             _wait_for_otp_inputs(driver, timeout=otp_ready_timeout)
         _clear_otp_inputs(driver)
@@ -261,7 +259,7 @@ def _complete_cloak_email_otp(
         try:
             _click_continue(driver)
         except Exception as exc:  # noqa: BLE001
-            logger.info("[Cloak注册][OTP] 未找到显式提交按钮，继续等待页面状态：%s", str(exc)[:120])
+            logger.info("[Cloak đăng ký][OTP] Không tìm thấy nút gửi riêng，tiếp tục chờ trạng thái trang：%s", str(exc)[:120])
 
         outcome = _wait_after_email_otp_submit(driver, timeout=10)
         if outcome == "accepted":
@@ -313,7 +311,7 @@ def run_cloak_registration(
             if pool is not None:
                 pool.bind_profile(tunnel, opened.profile_id)
         registration_geo = (((opened.raw or {}).get("locale") or {}).get("geo") or {})
-        logger.info("[Cloak注册] 开始：%s，profile=%s", email, opened.profile_id)
+        logger.info("[Cloak đăng ký] Bắt đầu：%s，profile=%s", email, opened.profile_id)
 
         def _email_supplier_after_input() -> str:
             nonlocal email
@@ -343,7 +341,7 @@ def run_cloak_registration(
             session_auto_jump_wait=45,
             otp_completion=_complete_cloak_email_otp,
             after_profile_submit=_after_cloak_profile_submit,
-            log_prefix="[Cloak注册]",
+            log_prefix="[Cloak đăng ký]",
         )
         if not flow_result.get("success"):
             if traffic_tracker is not None:
@@ -362,96 +360,94 @@ def run_cloak_registration(
         totp_secret = None
         twofa_status = "disabled"
         twofa_error = None
+        setup_owner = None
+        setup_generation = None
         if _twofa_cfg.ENABLE_2FA:
-            from core.account_export import setup_2fa_for_registration
+            from core.twofa_setup import setup_2fa
+
+            enrollment_started = False
+
+            def mark_enrollment_started() -> None:
+                nonlocal enrollment_started
+                enrollment_started = True
+
             try:
-                # Let the fresh signup session stabilize before MFA enrollment.
+                snapshot = db.get_account(account_id)
+                password = str(openai_password or "")
+                if (not isinstance(snapshot, dict)
+                    or str(snapshot.get("email") or "").strip().casefold() != email.strip().casefold()
+                    or str(snapshot.get("registration_password") or "") != password):
+                    raise RuntimeError("账号状态或注册密码已变化，未开始 2FA")
+                setup_owner = uuid.uuid4().hex
+                claim = db.claim_twofa_change(
+                    email=email, owner_id=setup_owner, expected_account_id=account_id,
+                    expected_totp_secret="", expected_generation=snapshot.get("twofa_generation"),
+                    registration_password=password, purpose="setup",
+                )
+                if not claim:
+                    raise RuntimeError("账号状态已变化或正在处理，未开始 2FA")
+                setup_generation = claim.get("generation")
+                if (claim.get("account_id") != account_id or claim.get("created") is not False
+                    or not isinstance(setup_generation, str) or not setup_generation):
+                    raise RuntimeError("无法确认 2FA 占用状态，请人工核对")
+                claimed = db.get_account(account_id)
+                if (not isinstance(claimed, dict)
+                    or str(claimed.get("email") or "").strip().casefold() != email.strip().casefold()
+                    or str(claimed.get("registration_password") or "") != password
+                    or claimed.get("twofa_generation") != setup_generation
+                    or claimed.get("credential_generation") != snapshot.get("credential_generation")):
+                    raise RuntimeError("账号凭证或状态已变化，未开始 2FA")
                 human_delay("post_auth", minimum=2.0, maximum=4.0)
-                totp_secret = setup_2fa_for_registration(BrowserPageTransport(driver), email)
+                totp_secret = setup_2fa(
+                    BrowserPageTransport(driver), email, reauth=True, retry_enroll=False,
+                    _on_enrollment_start=mark_enrollment_started,
+                )
+                enrollment_started = True
+                if not isinstance(totp_secret, str) or not totp_secret.strip():
+                    raise RuntimeError("2FA 结果缺少密钥，请人工核对")
+                from core.account_save_metadata import prepare_account_save_metadata
+
+                email_source = resolve_email_source(email)
+                proxy_used = ((opened.raw or {}).get("proxy") if opened else None) or proxy or None
+                metadata = prepare_account_save_metadata(email, email_source, {
+                    "user": session_info.get("user"), "account": session_info.get("account"),
+                    "expires": session_info.get("expires"),
+                    "cloakbrowser": {"profile_id": opened.profile_id, "open_result": opened.raw},
+                    "registration_password": password, "registration_driver": "cloak",
+                    "registration_name": name, "registration_birthday": birthday,
+                    "twofa_status": "active", "twofa_error": None,
+                })
+                if not db.finish_twofa_setup(
+                    account_id, owner_id=setup_owner, expected_email=email, expected_totp_secret="",
+                    expected_generation=setup_generation, totp_secret=totp_secret,
+                    access_token=access_token, extra=metadata["extra"], email_source=email_source,
+                    proxy_used=proxy_used, registration_ip=registration_geo.get("ip") or None,
+                    account_locale=metadata["account_locale"] or None,
+                    account_country=metadata["account_country"] or None,
+                    account_locale_source=metadata["account_locale_source"] or None,
+                    source_cdk=metadata["source_cdk"],
+                ):
+                    raise RuntimeError("2FA 已激活但无法确认保存，请人工核对")
                 twofa_status = "active"
-                db.update_account_2fa(account_id, status="active", totp_secret=totp_secret)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - preserve the checkpoint and uncertain claim.
                 twofa_status = "failed"
                 twofa_error = f"{type(exc).__name__}: {str(exc)[:300]}"
-                db.update_account_2fa(account_id, status="failed", error=twofa_error)
-                logger.error(
-                    "[Cloak注册] 2FA 设置失败，当前浏览器内 re-auth 已耗尽，准备关闭浏览器并重新执行 email OTP 登录：%s",
-                    twofa_error,
-                )
-                try:
-                    # setup_2fa() already exhausted its 3 in-session attempts.
-                    # The recovery workflow owns a fresh browser for each of its
-                    # three attempts and logs in with email + OTP before retrying MFA.
-                    driver.quit()
-                except Exception as close_exc:  # noqa: BLE001 - recovery must still be attempted.
-                    logger.debug("[Cloak注册] 2FA recovery browser close failed: %s", close_exc)
-                driver = None
-                if traffic_tracker is not None:
+                if setup_owner and setup_generation and not enrollment_started:
                     try:
-                        traffic_tracker.stop()
-                    except Exception:  # noqa: BLE001, S110
-                        pass
-                    traffic_tracker = None
-                if openai_password:
-                    try:
-                        from core.browser_twofa_retry import run_twofa_retry
-
-                        recovery = run_twofa_retry(
-                            {
-                                "id": account_id,
-                                "email": email,
-                                "registration_password": openai_password,
-                                "access_token": access_token,
-                                "proxy_used": proxy,
-                            },
-                            max_attempts=3,
-                            browser_restart_attempts=3,
-                            proxy=proxy,
+                        released = db.release_twofa_change(
+                            account_id, owner_id=setup_owner, expected_email=email,
+                            expected_totp_secret="", expected_generation=setup_generation,
+                            failure_error=twofa_error,
                         )
-                    except Exception as recovery_exc:  # noqa: BLE001 - preserve the checkpointed account.
-                        recovery = {
-                            "ok": False,
-                            "message": f"{type(recovery_exc).__name__}: {str(recovery_exc)[:300]}",
-                        }
-                    if recovery.get("ok"):
-                        logger.info(
-                            "[Cloak注册] 关闭浏览器后重新 email OTP 登录成功，2FA 已激活：account_id=%s",
-                            recovery.get("account_id") or account_id,
-                        )
-                        return {
-                            "success": True,
-                            "email": recovery.get("email") or email,
-                            "account_id": recovery.get("account_id") or account_id,
-                            "access_token": recovery.get("access_token") or access_token,
-                            "totp_secret": recovery.get("totp_secret"),
-                            "twofa_status": "active",
-                            "twofa_error": None,
-                            "codex": recovery.get("codex"),
-                            "error": None,
-                        }
-                    twofa_error = (
-                        f"{twofa_error}; 浏览器重启 3 次后仍无法完成 email OTP/2FA: "
-                        f"{str(recovery.get('message') or 'unknown error')[:300]}"
-                    )
-                try:
-                    from core.registration_auto_pay153 import (
-                        enqueue_registration_auto_pay153,
-                    )
-
-                    enqueue_registration_auto_pay153(
-                        account_id=account_id,
-                        email=email,
-                        access_token=access_token,
-                        proxy=proxy,
-                    )
-                except Exception as queue_exc:  # noqa: BLE001 - preserve the checkpointed account.
-                    logger.warning(
-                        "[PAY.153][Cloak注册] 2FA 失败后的自动任务未入队: %s: %s",
-                        type(queue_exc).__name__,
-                        str(queue_exc)[:180],
-                    )
-                logger.error("[Cloak注册] 2FA 设置失败，账号已保留待重试：%s", twofa_error)
-                return {"success": False, "email": email, "account_id": account_id, "access_token": access_token, "twofa_status": twofa_status, "twofa_error": twofa_error, "error": f"2FA 设置失败，账号已保存：{twofa_error}"}
+                    except Exception as release_exc:  # noqa: BLE001 - an uncertain release remains blocked.
+                        logger.warning("[Cloak đăng ký] Giải phóng khóa 2FA không thành công: %s", type(release_exc).__name__)
+                        released = False
+                    if not released:
+                        twofa_error = "Không thể xác nhận đã giải phóng quyền giữ chỗ 2FA, hãy kiểm tra thủ công"
+                elif enrollment_started:
+                    twofa_error = "Chưa xác nhận kết quả kích hoạt hoặc lưu 2FA, hãy kiểm tra thủ công và không tự động thử lại"
+                logger.error("[Cloak đăng ký] 2FA thiết lập không thành công：%s", twofa_error)
+                return {"success": False, "email": email, "account_id": account_id, "access_token": access_token, "totp_secret": None, "twofa_status": twofa_status, "twofa_error": twofa_error, "error": f"2FA 设置失败，账号已保存：{twofa_error}"}
 
         codex_result = {
             "status": "skipped",
@@ -482,7 +478,7 @@ def run_cloak_registration(
                     else "邮箱 OTP fallback（注册密码或 TOTP 不完整）"
                 )
                 logger.info(
-                    "[Cloak注册][Codex] 复用当前 CloakBrowser 窗口执行 Codex 授权，登录方式=%s",
+                    "[Cloak đăng ký][Codex] Dùng lại cửa sổ CloakBrowser hiện tại để cấp quyền cho Codex  trong phiên đăng ký，phương thức đăng nhập=%s",
                     login_mode,
                 )
                 _check_manual_stop()
@@ -516,7 +512,7 @@ def run_cloak_registration(
                 )
                 codex_result = auto_codex["codex"]
             else:
-                logger.info("[Cloak注册][Codex] ENABLE_CODEX_AUTO=False，注册后跳过 Codex OAuth")
+                logger.info("[Cloak đăng ký][Codex] ENABLE_CODEX_AUTO=False，bỏ qua bước sau đăng ký Codex OAuth")
         except Exception as exc:  # noqa: BLE001
             codex_result = {"status": "failed", "ok": False, "message": f"{type(exc).__name__}: {str(exc)[:180]}"}
 
@@ -524,28 +520,55 @@ def run_cloak_registration(
         post_register_dwell(email, label="Cloak注册")
         if traffic_tracker is not None:
             network_traffic = traffic_tracker.stop()
-        account_id = save_account_data(
-            email=email,
-            access_token=access_token,
-            totp_secret=totp_secret,
-            email_source=resolve_email_source(email),
-            proxy_used=((opened.raw or {}).get("proxy") if opened else None) or proxy or None,
-            registration_ip=registration_geo.get("ip") or None,
-            batch_dir=batch_dir,
-            auto_plan_check=False,
-            extra={
-                "user": session_info.get("user"),
-                "account": session_info.get("account"),
-                "expires": session_info.get("expires"),
-                "cloakbrowser": {"profile_id": opened.profile_id, "open_result": opened.raw},
-                "registration_password": openai_password,
-                "registration_driver": "cloak",
-                "twofa_status": twofa_status,
-                "twofa_error": twofa_error,
-                "codex": codex_result,
-                "network_traffic": network_traffic,
-            },
-        )
+        archive_extra = {
+            "user": session_info.get("user"), "account": session_info.get("account"),
+            "expires": session_info.get("expires"),
+            "cloakbrowser": {"profile_id": opened.profile_id, "open_result": opened.raw},
+            "registration_password": openai_password, "registration_driver": "cloak",
+            "twofa_status": twofa_status, "twofa_error": twofa_error,
+            "codex": codex_result, "network_traffic": network_traffic,
+        }
+        if setup_generation:
+            try:
+                from core.account_archive import _append_batch_archive
+                from core.email_provider import mark_email_consumed
+
+                if not db.update_twofa_setup_metadata(
+                    account_id,
+                    owner_id=setup_owner,
+                    expected_email=email,
+                    expected_totp_secret=totp_secret,
+                    expected_generation=setup_generation,
+                    updates={"codex": codex_result, "network_traffic": network_traffic},
+                ):
+                    raise RuntimeError("无法确认 2FA 后置元数据保存")
+                mark_email_consumed(email)
+                _append_batch_archive(
+                    row_id=account_id, email=email, access_token=access_token,
+                    totp_secret=totp_secret, email_source=email_source, proxy_used=proxy_used,
+                    extra=archive_extra, batch_dir=batch_dir,
+                )
+                if not db.finalize_twofa_setup(
+                    account_id, owner_id=setup_owner, expected_email=email,
+                    expected_totp_secret=totp_secret, expected_generation=setup_generation,
+                ):
+                    raise RuntimeError("无法确认 2FA 最终保存")
+            except Exception as exc:  # noqa: BLE001 - retain the committed claim for reconciliation.
+                logger.error("[Cloak đăng ký] Lưu trữ cục bộ hoặc xác nhận cuối không thành công: %s", type(exc).__name__)
+                twofa_error = "2FA đã lưu nhưng lưu trữ cục bộ hoặc xác nhận cuối thất bại, hãy kiểm tra thủ công"
+                return {
+                    "success": False, "partial_success": True, "email": email, "account_id": account_id,
+                    "access_token": access_token, "totp_secret": totp_secret, "twofa_status": "active",
+                    "twofa_error": twofa_error, "codex": codex_result, "error": twofa_error,
+                }
+        else:
+            account_id = account_persistence.save_account_data(
+                email=email, access_token=access_token, totp_secret=totp_secret,
+                email_source=resolve_email_source(email),
+                proxy_used=((opened.raw or {}).get("proxy") if opened else None) or proxy or None,
+                registration_ip=registration_geo.get("ip") or None,
+                batch_dir=batch_dir, auto_plan_check=False, extra=archive_extra,
+            )
         codex_ok = codex_result.get("ok") or codex_result.get("status") == "skipped"
         return {"success": bool(codex_ok), "email": email, "account_id": account_id, "access_token": access_token, "totp_secret": totp_secret, "twofa_status": twofa_status, "twofa_error": twofa_error, "codex": codex_result, "error": None if codex_ok else f"Codex 未完成: {codex_result.get('message')}"}
     except Exception as exc:
@@ -554,15 +577,15 @@ def run_cloak_registration(
                 network_traffic = traffic_tracker.stop()
             except Exception:  # noqa: BLE001, S110
                 pass
-        logger.error("[Cloak注册] 失败：%s: %s", type(exc).__name__, exc)
-        logger.debug("[Cloak注册] 失败详情", exc_info=True)
+        logger.error("[Cloak đăng ký] Thất bại：%s: %s", type(exc).__name__, exc)
+        logger.debug("[Cloak đăng ký] Chi tiết lỗi", exc_info=True)
         # Flow dùng chung đã release email cho lỗi xảy ra bên trong nó; ở đây chỉ
         # cần release cho lỗi trước/sau flow (build driver, 2FA, Codex, save).
         release_registration_email_on_failure(
             exc,
             email,
             create_acknowledged=True,
-            log_prefix="[Cloak注册]",
+            log_prefix="[Cloak đăng ký]",
         )
         return registration_failure_result(exc, email, extras={"network_traffic": network_traffic})
     finally:

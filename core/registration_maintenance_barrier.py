@@ -117,7 +117,7 @@ class RegistrationMaintenanceBarrier:
         try:
             self.start(reason, drain_timeout_seconds)
         except MaintenanceBarrierError:
-            logger.debug("[Barrier] 已有维护屏障正在运行，跳过")
+            logger.debug("[Barrier] Đã có rào chắn bảo trì đang hoạt động， bỏ qua")
             return False
         
         # Wait for all active workers to finish (DRAINING → AWAITING_CONFIRMATION)
@@ -128,7 +128,7 @@ class RegistrationMaintenanceBarrier:
             
             if self._state != AWAITING_CONFIRMATION:
                 logger.warning(
-                    "[Barrier] drain 超时或状态异常 (%s)，取消维护",
+                    "[Barrier] drain quá thời gian chờ hoặc ở trạng thái bất thường (%s)， hủy bảo trì",
                     self._state,
                 )
                 if self._barrier_id:
@@ -142,16 +142,16 @@ class RegistrationMaintenanceBarrier:
         try:
             success = callback()
         except Exception:
-            logger.exception("[Barrier] maintenance callback 失败")
+            logger.exception("[Barrier] maintenance callback thất bại")
             success = False
         
         # Reopen gate
         if self._barrier_id:
             try:
                 self.confirm(self._barrier_id)
-                logger.info("[Barrier] 维护完成，已恢复")
+                logger.info("[Barrier] Bảo trì hoàn tất， đã khôi phục hoạt động")
             except Exception:
-                logger.exception("[Barrier] confirm 失败，尝试 cancel")
+                logger.exception("[Barrier] confirm thất bại， thử cancel")
                 try:
                     self.cancel(self._barrier_id)
                 except Exception:  # noqa: BLE001, S110
@@ -169,7 +169,7 @@ class RegistrationMaintenanceBarrier:
         try:
             self.start(reason, drain_timeout_seconds=drain_timeout_seconds)
         except MaintenanceBarrierError:
-            logger.debug("[Barrier] 已有屏障运行，跳过 deferred rotation")
+            logger.debug("[Barrier] Đã có rào chắn đang hoạt động， bỏ qua deferred rotation")
             return False
 
         deadline = time.time() + drain_timeout_seconds
@@ -180,7 +180,7 @@ class RegistrationMaintenanceBarrier:
 
         if self._active_job_ids:
             logger.warning(
-                "[Barrier] deferred rotation 仍有 %d active，gate 保持关闭",
+                "[Barrier] deferred rotation vẫn còn %d active，gate vẫn đóng",
                 len(self._active_job_ids),
             )
             return False
@@ -208,7 +208,7 @@ class RegistrationMaintenanceBarrier:
         try:
             success = bool(rotation_callback())
         except Exception:
-            logger.exception("[Barrier] rotation callback 失败")
+            logger.exception("[Barrier] rotation callback thất bại")
             success = False
 
         if not success:
@@ -216,18 +216,18 @@ class RegistrationMaintenanceBarrier:
                 if self._barrier_id == barrier_id and self._state == AWAITING_CONFIRMATION:
                     self._last_outcome = "rotation_failed"
                     self._condition.notify_all()
-            logger.warning("[Barrier] rotation 未验证成功，gate 保持关闭")
+            logger.warning("[Barrier] rotation chưa xác minh được kết quả thành công，gate vẫn đóng")
             return False
 
         if not barrier_id:
-            logger.error("[Barrier] rotation 成功但 barrier_id 缺失，gate 保持关闭")
+            logger.error("[Barrier] rotation thành công nhưng barrier_id bị thiếu，gate vẫn đóng")
             return False
         try:
             self.confirm(barrier_id)
         except MaintenanceBarrierError:
-            logger.exception("[Barrier] rotation 成功但 confirm 失败，gate 保持关闭")
+            logger.exception("[Barrier] rotation thành công nhưng confirm thất bại，gate vẫn đóng")
             return False
-        logger.info("[Barrier] rotation 完成，gate 已恢复")
+        logger.info("[Barrier] rotation hoàn tất，gate đã mở lại")
         return True
 
     def confirm(self, barrier_id: str) -> dict:

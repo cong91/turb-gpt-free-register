@@ -280,13 +280,13 @@ def _reenqueue_recovered_plan_checks(account_ids: list[int]) -> None:
                 trigger="startup_recovery",
             )
         except Exception:
-            logger.exception("[Plan] 启动恢复重新入队套餐查询异常: id=%s", acc_id)
+            logger.exception("[Plan] Lỗi khi đưa lại lượt kiểm tra gói vào hàng đợi lúc khởi động: id=%s", acc_id)
             continue
         if queued.get("accepted"):
-            logger.info("[Plan] 启动恢复已重新入队套餐查询: id=%s", acc_id)
+            logger.info("[Plan] Đã đưa lại lượt kiểm tra gói vào hàng đợi lúc khởi động: id=%s", acc_id)
         elif queued.get("error"):
             logger.warning(
-                "[Plan] 启动恢复重新入队套餐查询失败: id=%s, error=%s",
+                "[Plan] Không thể đưa lại lượt kiểm tra gói vào hàng đợi lúc khởi động: id=%s, error=%s",
                 acc_id,
                 queued.get("error"),
             )
@@ -358,7 +358,7 @@ def create_app(auth_code: str | None = None) -> Flask:
             try:
                 on_download()
             except Exception as exc:
-                logger.exception("下载回调失败: download_id=%s", download_id)
+                logger.exception("Callback tải xuống thất bại: download_id=%s", download_id)
                 return jsonify({"ok": False, "error": f"记录导出状态失败: {type(exc).__name__}: {exc}"}), 500
         _prepared_downloads.pop(str(download_id or ""), None)
         return Response(
@@ -382,23 +382,23 @@ def create_app(auth_code: str | None = None) -> Flask:
     plan_check_recovery = db.recover_interrupted_plan_checks()
     recovered_plan_checks = plan_check_recovery.get("recovered") or []
     if recovered_plan_checks:
-        logger.warning("已恢复 %s 个因 WebUI 重启中断的套餐查询状态", len(recovered_plan_checks))
+        logger.warning("Đã khôi phục %s trạng thái kiểm tra gói bị gián đoạn do WebUI khởi động lại", len(recovered_plan_checks))
         _reenqueue_recovered_plan_checks(plan_check_recovery.get("requeueable") or [])
     recovered_extract_links = db.recover_interrupted_extract_links()
     if recovered_extract_links:
-        logger.warning("已恢复 %s 个因 WebUI 重启中断的提链状态", recovered_extract_links)
+        logger.warning("Đã khôi phục %s trạng thái lấy liên kết bị gián đoạn do WebUI khởi động lại", recovered_extract_links)
     recovered_pay153 = db.recover_interrupted_pay153()
     if recovered_pay153:
-        logger.warning("已恢复 %s 个因 WebUI 重启中断的 PAY.153 状态，请确认后重试", recovered_pay153)
+        logger.warning("Đã khôi phục %s trạng thái PAY.153 bị gián đoạn do WebUI khởi động lại; hãy xác nhận trước khi thử lại", recovered_pay153)
     recovered_live_checks = db.recover_interrupted_live_checks()
     if recovered_live_checks:
-        logger.warning("已恢复 %s 个因 WebUI 重启中断的查活状态", recovered_live_checks)
+        logger.warning("Đã khôi phục %s trạng thái kiểm tra hoạt động bị gián đoạn do WebUI khởi động lại", recovered_live_checks)
     recovered_codex_agents = db.recover_interrupted_codex_agents()
     if recovered_codex_agents:
-        logger.warning("已恢复 %s 个因 WebUI 重启中断的 Codex Agent Token 状态", recovered_codex_agents)
+        logger.warning("Đã khôi phục %s trạng thái Codex Agent Token bị gián đoạn do WebUI khởi động lại", recovered_codex_agents)
     recovered_totp_setups = db.recover_interrupted_totp_setups()
     if recovered_totp_setups:
-        logger.warning("已恢复 %s 个因 WebUI 重启中断的 2FA 状态", recovered_totp_setups)
+        logger.warning("Đã khôi phục %s trạng thái 2FA bị gián đoạn do WebUI khởi động lại", recovered_totp_setups)
 
     # ----------------------------------------------------------
     # 页面
@@ -1626,7 +1626,7 @@ def create_app(auth_code: str | None = None) -> Flask:
                 "sub2api_total": result.get("total"),
             })
         except Exception:
-            logger.exception("更新账号 sub2api 上传状态失败: account_id=%s", acc.get("id"))
+            logger.exception("Không thể cập nhật trạng thái tải lên sub2api của tài khoản: account_id=%s", acc.get("id"))
         return result
 
     @app.post("/api/accounts/<int:acc_id>/codex-agent/upload-sub2")
@@ -2636,7 +2636,7 @@ def create_app(auth_code: str | None = None) -> Flask:
                 account_text = "\n".join(account_lines)
                 zf.writestr(accounts_name, account_text + ("\n" if account_text else ""))
         except Exception as exc:
-            logger.exception("[Codex] 构建本地导出 ZIP 失败")
+            logger.exception("[Codex] Không thể tạo tệp ZIP xuất cục bộ")
             return jsonify({"ok": False, "error": f"构建导出 ZIP 失败: {type(exc).__name__}: {exc}"}), 500
 
         try:
@@ -2645,10 +2645,10 @@ def create_app(auth_code: str | None = None) -> Flask:
                 expected_payloads={item["filename"]: item["data"] for item in bundle},
             )
         except ValueError as exc:
-            logger.warning("[Codex] 本地导出状态冲突: %s", exc)
+            logger.warning("[Codex] Xung đột trạng thái xuất cục bộ: %s", exc)
             return jsonify({"ok": False, "error": str(exc)}), 409
         except Exception as exc:
-            logger.exception("[Codex] 更新本地导出归档状态失败")
+            logger.exception("[Codex] Không thể cập nhật trạng thái lưu trữ bản xuất cục bộ")
             return jsonify({"ok": False, "error": f"更新导出归档状态失败: {type(exc).__name__}: {exc}"}), 500
 
         dl_name = f"codex-local-bulk-{timestamp}.zip"
@@ -2926,7 +2926,7 @@ def create_app(auth_code: str | None = None) -> Flask:
                 shown = new_status or "空"
                 f.write(f"{ts} [WARNING] [Codex 补跑] 用户手动重置补跑中状态，当前状态={shown}\n")
         except Exception:
-            logger.exception("写入 Codex 补跑重置日志失败")
+            logger.exception("Không thể ghi nhật ký đặt lại trạng thái chạy bù Codex")
 
         return jsonify({"ok": True, "message": "已重置补跑中状态", "status": new_status})
 
@@ -3030,7 +3030,7 @@ def create_app(auth_code: str | None = None) -> Flask:
             )
 
         def _bulk_runner(items: list[dict], max_workers: int, batch: str):
-            logger.info(f"[Codex 批量补跑] 启动 batch={batch} count={len(items)} workers={max_workers}")
+            logger.info(f"[Chạy bù Codex hàng loạt] Bắt đầu batch={batch} count={len(items)} workers={max_workers}")
             with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=f"codex-bulk-{batch}") as ex:
                 futures = [
                     ex.submit(
@@ -3046,8 +3046,8 @@ def create_app(auth_code: str | None = None) -> Flask:
                     try:
                         fut.result()
                     except Exception:
-                        logger.exception(f"[Codex 批量补跑] 子任务异常 batch={batch}")
-            logger.info(f"[Codex 批量补跑] 完成 batch={batch}")
+                        logger.exception(f"[Chạy bù Codex hàng loạt] Tác vụ con gặp lỗi batch={batch}")
+            logger.info(f"[Chạy bù Codex hàng loạt] Hoàn tất batch={batch}")
 
         threading.Thread(
             target=_bulk_runner,
@@ -3340,7 +3340,7 @@ def create_app(auth_code: str | None = None) -> Flask:
             result = RoxyBrowserClient().list_workspaces()
             return jsonify(result)
         except Exception as exc:
-            logger.exception("获取 Roxy 团队/工作区失败")
+            logger.exception("Không thể lấy nhóm/không gian làm việc Roxy")
             return jsonify({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 500
 
     # ----------------------------------------------------------
@@ -3384,7 +3384,7 @@ def create_app(auth_code: str | None = None) -> Flask:
                 import config as _config_pkg
                 _config_pkg.reload_all()
             except Exception:
-                logger.exception("CloudMail Token 写入后热加载失败")
+                logger.exception("Không thể nạp lại cấu hình sau khi lưu CloudMail Token")
             return jsonify({
                 "ok": True,
                 "token": token,
@@ -3392,7 +3392,7 @@ def create_app(auth_code: str | None = None) -> Flask:
                 "message": "CloudMail Token 已生成，且当前 CloudMail 配置已保存",
             })
         except Exception as exc:
-            logger.exception("生成 CloudMail Token 失败")
+            logger.exception("Không thể tạo CloudMail Token")
             return jsonify({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 400
 
     @app.post("/api/cloudmail/domains")
@@ -3427,7 +3427,7 @@ def create_app(auth_code: str | None = None) -> Flask:
                 import config as _config_pkg
                 _config_pkg.reload_all()
             except Exception:
-                logger.exception("CloudMail 域名写入后热加载失败")
+                logger.exception("Không thể nạp lại cấu hình sau khi lưu tên miền CloudMail")
             return jsonify({
                 "ok": True,
                 "domains": domains,
@@ -3436,7 +3436,7 @@ def create_app(auth_code: str | None = None) -> Flask:
                 "message": f"已获取 {len(domains)} 个 CloudMail 可用域名并保存",
             })
         except Exception as exc:
-            logger.exception("获取 CloudMail 域名失败")
+            logger.exception("Không thể lấy tên miền CloudMail")
             return jsonify({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 400
 
     @app.post("/api/viotp/openai-service")
@@ -3468,7 +3468,7 @@ def create_app(auth_code: str | None = None) -> Flask:
                 },
             })
         except Exception as exc:
-            logger.exception("获取 ViOTP OpenAI 服务失败")
+            logger.exception("Không thể lấy dịch vụ OpenAI trên ViOTP")
             return jsonify({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 400
 
     @app.post("/api/config")
@@ -3482,7 +3482,7 @@ def create_app(auth_code: str | None = None) -> Flask:
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         except Exception as exc:
-            logger.exception("配置写入失败")
+            logger.exception("Không thể lưu cấu hình")
             return jsonify({"ok": False, "error": f"{type(exc).__name__}: {exc}"}), 500
 
         # 写盘成功后立即热加载所有 config 子模块，让运行时代码看到新值。
@@ -3494,7 +3494,7 @@ def create_app(auth_code: str | None = None) -> Flask:
         except Exception as exc:
             reload_ok = False
             reload_err = f"{type(exc).__name__}: {exc}"
-            logger.exception("配置热加载失败")
+            logger.exception("Không thể nạp lại cấu hình trong khi chạy")
 
         return jsonify({
             "ok": True,

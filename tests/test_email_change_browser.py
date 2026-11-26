@@ -58,6 +58,39 @@ class EmailChangeBrowserWorkflowTests(unittest.TestCase):
         wait_success.assert_called_once()
         acknowledge.assert_called_once_with(item.gmail_account(), "654321")
 
+    def test_unverified_session_stops_before_requesting_email_change(self):
+        item = EmailChangeInput(
+            old_email="old@example.com",
+            password="test-password",
+            totp_secret="test-authenticator",
+            new_email="new@example.com",
+            code_url="https://mail.example/otp/1",
+        )
+        for session in (
+            {},
+            {"user": {"email": item.old_email}},
+            {"accessToken": "test-token", "user": {"email": "other@example.com"}},
+        ):
+            with self.subTest(session_fields=tuple(session)):
+                response = Mock(status=200)
+                response.json.return_value = session
+                driver = Mock(current_url="https://chatgpt.com/")
+                driver.context.request.get.return_value = response
+                with (
+                    patch.object(email_change, "_login_chatgpt_with_credentials"),
+                    patch.object(email_change, "_open_settings_account") as settings,
+                    patch.object(email_change, "snapshot_verification_code") as snapshot,
+                    patch.object(email_change, "_submit_email_change_request") as request,
+                    patch.object(email_change, "poll_new_email_otp") as poll,
+                    patch.object(email_change, "_submit_email_verification_code"),
+                    patch.object(email_change, "_wait_for_email_change_success"),
+                    patch.object(email_change, "acknowledge_verification_code"),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "xác minh tài khoản"):
+                        email_change.change_email_in_browser(driver, item, keep_session=True)
+                for action in (settings, snapshot, request, poll):
+                    action.assert_not_called()
+
     def test_submit_error_after_attempt_is_uncertain_and_never_retried(self):
         item = EmailChangeInput(
             old_email="old@example.com",

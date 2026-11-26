@@ -103,7 +103,7 @@ def _log_prefix(driver=None) -> str:
             return explicit
     except Exception:  # noqa: BLE001, S110
         pass
-    return "[Browser注册]"
+    return "[Browser đăng ký]"
 
 
 def _registration_timeout(driver=None, fallback: int | None = None) -> int:
@@ -157,7 +157,7 @@ def _safe_get(driver, url: str, *, timeout: int = 45, attempts: int = 2, accept_
         except TimeoutException as exc:
             last_exc = exc
             logger.warning(
-                "%s 页面加载超时，尝试停止加载后检查 DOM：url=%s attempt=%s/%s error=%s",
+                "%s Tải trang quá thời gian chờ， thử dừng tải rồi kiểm tra DOM：url=%s attempt=%s/%s error=%s",
                 _log_prefix(driver), url, attempt, attempts, str(exc).splitlines()[0] if str(exc) else "TimeoutException",
             )
             try:
@@ -178,7 +178,7 @@ def _safe_get(driver, url: str, *, timeout: int = 45, attempts: int = 2, accept_
             target_ok = any(h in current for h in hosts) if hosts else (url.split("/", 3)[2].lower() in current)
             if target_ok and has_body:
                 logger.info(
-                    "%s 页面加载虽超时但 DOM 可用，继续流程：current=%s readyState=%s",
+                    "%s Tải trang quá thời gian chờ nhưng DOM đã sẵn sàng， tiếp tục quy trình：current=%s readyState=%s",
                     _log_prefix(driver), current[:180], ready or "-",
                 )
                 return
@@ -192,7 +192,7 @@ def _safe_get(driver, url: str, *, timeout: int = 45, attempts: int = 2, accept_
         except WebDriverException as exc:
             last_exc = exc
             if attempt < attempts:
-                logger.warning("%s 页面跳转失败，准备重试：url=%s attempt=%s/%s error=%s", _log_prefix(driver), url, attempt, attempts, exc)
+                logger.warning("%s Không thể chuyển trang， chuẩn bị thử lại：url=%s attempt=%s/%s error=%s", _log_prefix(driver), url, attempt, attempts, exc)
                 time.sleep(1.5 * attempt)
                 continue
             raise
@@ -273,7 +273,7 @@ def _human_click(driver, el, *, label: str = "") -> None:
             el.click();
             """, el)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("%s 人工化点击失败，回退 el.click label=%s err=%s", _log_prefix(driver), label, exc)
+        logger.debug("%s Bấm mô phỏng thao tác người dùng thất bại， chuyển sang el.click label=%s err=%s", _log_prefix(driver), label, exc)
         time.sleep(random.uniform(0.12, 0.45))
         try:
             driver.execute_script("arguments[0].click();", el)
@@ -344,7 +344,7 @@ def _human_type_text(driver, el, value: str, *, clear: bool = True) -> None:
             el,
         )
     except Exception as exc:
-        logger.debug("%s 人工化输入失败，回退 JS setter err=%s", _log_prefix(driver), exc)
+        logger.debug("%s Nhập liệu mô phỏng thao tác người dùng thất bại， chuyển sang JS setter err=%s", _log_prefix(driver), exc)
         if not typing_js_fallback_allowed(driver):
             # Remote backend forbids the JS-setter fallback.
             raise RuntimeError(f"人工输入失败，已禁止瞬时 fill 兜底: {type(exc).__name__}: {exc}") from exc
@@ -826,7 +826,7 @@ def _wait_email_submit_next_state(driver, email: str, timeout: int = 18) -> str:
                 debounce = 18.0 if ("/auth/login" in url and "email=" in url) else 5.0
                 if now - cleared_last_log_at > 2.0:
                     logger.info(
-                        "%s 邮箱提交后检测到输入框短暂清空，继续等待跳转：elapsed=%.1fs debounce=%.1fs url=%s",
+                        "%s Ô nhập tạm thời bị xóa sau khi gửi địa chỉ email， tiếp tục chờ chuyển trang：elapsed=%.1fs debounce=%.1fs url=%s",
                         _log_prefix(driver), now - cleared_seen_at, debounce, url[:180],
                     )
                     cleared_last_log_at = now
@@ -838,14 +838,14 @@ def _wait_email_submit_next_state(driver, email: str, timeout: int = 18) -> str:
                 ):
                     recover = _recover_email_submit_if_stuck(driver, email)
                     cleared_recover_done = True
-                    logger.info("%s 邮箱提交后仍停留在 login?email，中途补交一次表单：%s", _log_prefix(driver), recover)
+                    logger.info("%s Vẫn ở login?email， sau khi gửi địa chỉ email nên gửi lại biểu mẫu một lần：%s", _log_prefix(driver), recover)
                 if now - cleared_seen_at >= debounce:
                     return "email_cleared"
             else:
                 cleared_seen_at = None
             # 仍是当前邮箱页，继续短等。
         time.sleep(0.8)
-    logger.info("%s 邮箱提交后等待下一步超时，最后邮箱页状态=%s", _log_prefix(driver), last)
+    logger.info("%s Hết thời gian chờ bước tiếp theo sau khi gửi địa chỉ email， trạng thái cuối của trang nhập email=%s", _log_prefix(driver), last)
     last_inputs = last.get("inputs") if isinstance(last, dict) else None
     return "email_page" if last_inputs else "unknown"
 
@@ -909,7 +909,7 @@ def _type_otp_with_verification(driver, expected: str, writer, input_kind: str) 
         actual = _otp_input_value(driver)
         if attempt < 3:
             logger.warning(
-                "%s[OTP] 输入校验不匹配，清空后重试：kind=%s attempt=%s/3 expected_len=%s actual_len=%s",
+                "%s[OTP] Giá trị nhập không khớp khi kiểm tra， xóa rồi thử lại：kind=%s attempt=%s/3 expected_len=%s actual_len=%s",
                 _log_prefix(driver), input_kind, attempt, len(expected), len(actual),
             )
             _clear_otp_inputs(driver)
@@ -1027,7 +1027,7 @@ def _click_resend_email_otp(driver, timeout: int = 20) -> dict:
             if btn:
                 text = str(btn.text or btn.get_attribute('value') or btn.get_attribute('data-dd-action-name') or '').strip()
                 _human_click(driver, btn, label="resend_otp")
-                logger.info("%s[OTP] 已点击重新发送验证码按钮：%s", _log_prefix(driver), text or '-')
+                logger.info("%s[OTP] Đã bấm nút gửi lại mã xác minh：%s", _log_prefix(driver), text or '-')
                 time.sleep(random.uniform(1.1, 2.4) if _browser_actions_enabled() else 1.5)
                 return {"ok": True, "text": text}
         except Exception as exc:  # noqa: BLE001
@@ -1059,10 +1059,10 @@ def _wait_after_email_otp_submit(driver, timeout: int = 30) -> str:
             str(i.get('ariaInvalid') or '').lower() == 'true' for i in (last.get('inputs') or [])
         )
         if has_error_mark:
-            logger.warning("%s[OTP] 提交后仍停留验证码页且存在错误标记，按验证码无效处理 snapshot=%s", _log_prefix(driver), last)
+            logger.warning("%s[OTP] Vẫn ở trang xác minh sau khi gửi và có dấu hiệu lỗi， coi mã xác minh là không hợp lệ snapshot=%s", _log_prefix(driver), last)
             return 'invalid'
         logger.warning(
-            "%s[OTP] 提交后 %ss 仍在验证码页但无错误标记，按跳转缓慢处理（accepted） snapshot=%s",
+            "%s[OTP] Sau khi gửi %ss vẫn ở trang xác minh nhưng không có dấu hiệu lỗi， coi là chuyển trang chậm（accepted） snapshot=%s",
             _log_prefix(driver), timeout, last
         )
         return 'accepted'
@@ -1107,7 +1107,7 @@ def _select_or_type(driver, selectors: list[str], value: str, timeout: int = 3) 
             _human_type_text(driver, el, str(value), clear=True)
         return True
     except Exception as exc:  # noqa: BLE001
-        logger.debug('%s 填写字段失败 selectors=%s value=%s err=%s', _log_prefix(driver), selectors, value, exc)
+        logger.debug('%s Không thể điền trường selectors=%s value=%s err=%s', _log_prefix(driver), selectors, value, exc)
         return False
 
 

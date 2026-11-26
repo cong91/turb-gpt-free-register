@@ -76,12 +76,12 @@ def _reenqueue_failed_plan_check(account_id: int, email: str) -> None:
             trigger="after_live_check",
         )
     except Exception as exc:  # noqa: BLE001 - 查活成功不应被复查入队失败拖垮。
-        _append_log(email, f"[查活] 自动复查套餐入队失败: {type(exc).__name__}: {str(exc)[:160]}")
+        _append_log(email, f"[Kiểm tra trạng thái] Không thể đưa việc kiểm tra gói tự động vào hàng đợi: {type(exc).__name__}: {str(exc)[:160]}")
         return
     if queued.get("accepted"):
-        _append_log(email, "[查活] AT 已刷新，套餐查询失败态已自动重新入队复查")
+        _append_log(email, "[Kiểm tra trạng thái] AT đã được làm mới; lần kiểm tra gói thất bại đã tự động được đưa lại vào hàng đợi")
     elif queued.get("error"):
-        _append_log(email, f"[查活] 自动复查套餐未执行: {queued.get('error')}")
+        _append_log(email, f"[Kiểm tra trạng thái] Không thực hiện kiểm tra gói tự động: {queued.get('error')}")
 
 
 def _run_live_check(
@@ -97,8 +97,11 @@ def _run_live_check(
         with _LOCK:
             _RUNNING.add(int(account_id))
         if not db.mark_account_live_check_running(account_id):
-            _append_log(email, "[查活] 账号已删除或查活状态已被重置，取消执行")
+            _append_log(email, "[Kiểm tra trạng thái] Tài khoản đã bị xóa hoặc trạng thái kiểm tra đã được đặt lại; hủy thực thi")
             return {"ok": False, "status": "failed", "error": "账号已删除或查活状态已被重置"}
+        token_snapshot = db.get_account_token_snapshot(account_id, expected_email=email)
+        if token_snapshot is None:
+            raise RuntimeError("账号不存在、邮箱已变更或安全操作正在进行，请稍后重试")
         selected_proxy = resolve_rotating_proxy(
             proxy,
             scope=LIVE_CHECK_PROXY_SCOPE,
@@ -117,10 +120,10 @@ def _run_live_check(
             account = {}
         email_source = str(account.get("email_source") or "").strip() or None
         if email_source:
-            _append_log(email, f"[查活] 使用注册时保存的邮箱来源：{email_source}")
+            _append_log(email, f"[Kiểm tra trạng thái] Dùng nguồn email đã lưu khi đăng ký: {email_source}")
         _append_log(
             email,
-            "[查活] 开始后台执行 "
+            "[Kiểm tra trạng thái] Bắt đầu thực thi nền "
             f"trigger={trigger} network_route={route.get('network_route')} "
             f"proxy_mode={route.get('proxy_mode')} proxy_used={route.get('proxy_used') or '-'} "
             f"fallback_reason={route.get('proxy_fallback_reason') or '-'}"
@@ -146,7 +149,7 @@ def _run_live_check(
             # 早期 403 多为当前出口 IP 被 Cloudflare 拦截；查活预检内部的多次
             # 重试会复用同一 IP，全部撞墙。这里作废当前租约并强制换一个出口
             # IP 重试一次，避免整次查活浪费在被封 IP 上。
-            _append_log(email, "[查活] 代理出口收到 403，作废租约并更换出口 IP 重试一次")
+            _append_log(email, "[Kiểm tra trạng thái] Proxy nhận 403; hủy hợp đồng thuê và đổi IP đầu ra để thử lại một lần")
             blocked_proxy = rotating_proxy
             release_rotating_proxy(
                 scope=LIVE_CHECK_PROXY_SCOPE,
@@ -164,7 +167,7 @@ def _run_live_check(
                     exclude_proxy_url=blocked_proxy,
                 )
             except Exception as exc:  # noqa: BLE001 - 换出口失败保留原失败结果。
-                _append_log(email, f"[查活] 更换出口 IP 失败，保留原失败结果: {type(exc).__name__}: {str(exc)[:160]}")
+                _append_log(email, f"[Kiểm tra trạng thái] Không thể đổi IP đầu ra; giữ nguyên kết quả lỗi ban đầu: {type(exc).__name__}: {str(exc)[:160]}")
                 fresh_proxy = None
             if fresh_proxy:
                 rotating_proxy = fresh_proxy
@@ -186,7 +189,7 @@ def _run_live_check(
             and selected_proxy
             and str(route.get("network_route") or "") == "proxy"
         ):
-            _append_log(email, "[查活] 代理出口持续 403，转直连登录兜底一次")
+            _append_log(email, "[Kiểm tra trạng thái] Proxy tiếp tục nhận 403; chuyển sang đăng nhập trực tiếp dự phòng một lần")
             result = check_account_liveness(
                 email,
                 proxy="",
@@ -203,7 +206,7 @@ def _run_live_check(
             and "403" in error_text
             and str(route.get("network_route") or "") == "proxy"
         ):
-            _append_log(email, "[查活] 直连出口仍 403，转 Roxy 浏览器登录兜底一次")
+            _append_log(email, "[Kiểm tra trạng thái] Kết nối trực tiếp vẫn nhận 403; chuyển sang đăng nhập bằng trình duyệt Roxy dự phòng một lần")
             try:
                 from core.live_check_browser import browser_refresh_session
 
@@ -219,16 +222,30 @@ def _run_live_check(
             except Exception as exc:  # noqa: BLE001 - 浏览器兜底失败保留原失败结果。
                 _append_log(
                     email,
-                    f"[查活] 浏览器兜底失败，保留原失败结果: {type(exc).__name__}: {str(exc)[:200]}",
+                    f"[Kiểm tra trạng thái] Dự phòng bằng trình duyệt thất bại; giữ nguyên kết quả lỗi ban đầu: {type(exc).__name__}: {str(exc)[:200]}",
                 )
-        db.update_account_liveness(account_id, result)
+        saved = db.update_account_liveness(
+            account_id,
+            result,
+            expected_email=email,
+            expected_token_generation=token_snapshot["token_generation"],
+        )
+        if not saved:
+            error = "Trạng thái tài khoản đã thay đổi; không lưu kết quả kiểm tra, vui lòng kiểm tra lại"
+            logger.warning("[Kiểm tra trạng thái] %s: %s", email, error)
+            return {
+                "ok": False,
+                "status": "failed",
+                "checked_at": result.get("checked_at") or local_now().isoformat(timespec="seconds"),
+                "error": error,
+            }
         if result.get("ok"):
-            _append_log(email, "[查活] 完成：账号正常，已刷新最新 AT/accessToken")
+            _append_log(email, "[Kiểm tra trạng thái] Hoàn tất: tài khoản đang hoạt động; AT/accessToken mới nhất đã được làm mới")
             _reenqueue_failed_plan_check(account_id, email)
         elif result.get("status") == "deactivated":
-            _append_log(email, f"[查活] 完成：{result.get('error') or 'OpenAI đã khóa tài khoản'}")
+            _append_log(email, f"[Kiểm tra trạng thái] Hoàn tất: {result.get('error') or 'OpenAI đã khóa tài khoản'}")
         else:
-            _append_log(email, f"[查活] 完成：失败 {result.get('error') or ''}")
+            _append_log(email, f"[Kiểm tra trạng thái] Hoàn tất: thất bại {result.get('error') or ''}")
         return result
     except Exception as exc:
         result = {
@@ -238,12 +255,12 @@ def _run_live_check(
             "error": f"{type(exc).__name__}: {str(exc)[:500]}",
         }
         try:
-            db.update_account_liveness(account_id, result)
+            db.update_account_liveness(account_id, result, expected_email=email)
         except Exception:
-            logger.exception("[查活] 写入异常状态失败: account_id=%s", account_id)
-        logger.exception("[查活] 后台异常: %s", email)
+            logger.exception("[Kiểm tra trạng thái] Ghi trạng thái ngoại lệ không thành công: account_id=%s", account_id)
+        logger.exception("[Kiểm tra trạng thái] Ngoại lệ chạy nền: %s", email)
         try:
-            _append_log(email, f"[查活] 后台异常：{result['error']}")
+            _append_log(email, f"[Kiểm tra trạng thái] Ngoại lệ chạy nền: {result['error']}")
         except Exception:  # noqa: BLE001, S110
             pass
         return result
@@ -277,7 +294,7 @@ def enqueue_account_live_check(
         _QUEUE_SLOTS.release()
         return {"accepted": False, "busy": True, "error": "该账号正在查活"}
 
-    _append_log(email, f"[查活] 已入队 account_id={account_id} trigger={trigger}", clear=True)
+    _append_log(email, f"[Kiểm tra trạng thái] Đã đưa vào hàng đợi account_id={account_id} trigger={trigger}", clear=True)
     try:
         _prepare_proxy_inventory()
         _EXECUTOR.submit(
@@ -296,7 +313,7 @@ def enqueue_account_live_check(
             "checked_at": local_now().isoformat(timespec="seconds"),
             "error": f"查活入队失败: {type(exc).__name__}: {str(exc)[:160]}",
         }
-        db.update_account_liveness(account_id, result)
+        db.update_account_liveness(account_id, result, expected_email=email)
         _append_log(email, result["error"])
         return {"accepted": False, "busy": False, "error": result["error"]}
 

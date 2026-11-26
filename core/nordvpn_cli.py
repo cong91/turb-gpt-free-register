@@ -86,7 +86,7 @@ def _run_nordvpn(*args: str, timeout: int | None = None) -> subprocess.Completed
         timeout = int(_cfg_attr("NORDVPN_CLI_TIMEOUT", 30) or 30)
     exe = _nordvpn_exe()
     cmd = [str(exe), *args]
-    logger.info("[NordVPN] 执行命令: %s", " ".join(cmd))
+    logger.info("[NordVPN] Thực thi lệnh: %s", " ".join(cmd))
     kwargs: dict = {
         "capture_output": True,
         "text": True,
@@ -244,7 +244,7 @@ def _pick_country_group() -> str | None:
     if not groups:
         return None
     picked = random.choice(groups)
-    logger.info("[NordVPN] 随机选择国家分组: %s (from %s)", picked, groups)
+    logger.info("[NordVPN] Chọn ngẫu nhiên nhóm quốc gia: %s (from %s)", picked, groups)
     return picked
 
 
@@ -259,7 +259,7 @@ def connect(country_group: str | None = None) -> bool:
     NORDVPN_ENABLED is False.
     """
     if not _cfg_attr("NORDVPN_ENABLED", False):
-        logger.debug("[NordVPN] 未启用，跳过 connect")
+        logger.debug("[NordVPN] Chưa bật， bỏ qua connect")
         return False
     group = country_group if country_group is not None else _pick_country_group()
     args = ["-c"]
@@ -269,14 +269,14 @@ def connect(country_group: str | None = None) -> bool:
         _run_nordvpn(*args)
     except NordVPNError as exc:
         _set_last_command_error(str(exc))
-        logger.exception("[NordVPN] connect 失败")
+        logger.exception("[NordVPN] connect thất bại")
         return False
     _set_last_command_error(None)
     delay = float(_cfg_attr("NORDVPN_POST_CONNECT_DELAY", 3.0) or 3.0)
     if delay > 0:
-        logger.info("[NordVPN] 等待 %.1f 秒让 tunnel 稳定...", delay)
+        logger.info("[NordVPN] Chờ %.1f giây để tunnel ổn định...", delay)
         time.sleep(delay)
-    logger.info("[NordVPN] 已连接%s", f" (group={group})" if group else "")
+    logger.info("[NordVPN] Đã kết nối%s", f" (group={group})" if group else "")
     return True
 
 
@@ -287,16 +287,16 @@ def disconnect() -> bool:
     (no error) when NORDVPN_ENABLED is False.
     """
     if not _cfg_attr("NORDVPN_ENABLED", False):
-        logger.debug("[NordVPN] 未启用，跳过 disconnect")
+        logger.debug("[NordVPN] Chưa bật， bỏ qua disconnect")
         return False
     try:
         _run_nordvpn("-d")
     except NordVPNError as exc:
         _set_last_command_error(str(exc))
-        logger.exception("[NordVPN] disconnect 失败")
+        logger.exception("[NordVPN] disconnect thất bại")
         return False
     _set_last_command_error(None)
-    logger.info("[NordVPN] 已断开")
+    logger.info("[NordVPN] Đã ngắt kết nối")
     return True
 
 
@@ -343,8 +343,8 @@ class VPNContext:
                 disconnect()
             except Exception:
                 logger.warning(
-                    "[NordVPN] VPNContext __exit__ disconnect 失败，"
-                    "VPN 可能仍在连接状态", exc_info=True,
+                    "[NordVPN] VPNContext __exit__ disconnect thất bại，"
+                    "VPN  có thể vẫn đang kết nối", exc_info=True,
                 )
 
 
@@ -384,13 +384,13 @@ def notify_registration_success() -> bool:
         _rotate_counter += 1
         if _rotate_counter < interval:
             logger.debug(
-                "[NordVPN] 轮换计数 %d/%d，尚未达到阈值",
+                "[NordVPN] Số lượt đổi IP %d/%d， chưa đạt ngưỡng",
                 _rotate_counter, interval,
             )
             return False
         _rotate_counter = 0
     logger.info(
-        "[NordVPN] 已达轮换阈值 (%d 个账号)，通知 caller 执行 IP 轮换",
+        "[NordVPN] Đã đạt ngưỡng đổi IP (%d tài khoản)， thông báo cho caller thực hiện đổi IP ",
         interval,
     )
     return True
@@ -454,7 +454,7 @@ def execute_rotation() -> bool:
             break
         if rotation_attempt == 0:
             logger.warning(
-                "[NordVPN] rotation: public IP 仍为 %s，重新选择一次服务器",
+                "[NordVPN] rotation: public IP vẫn là %s， chọn lại máy chủ một lần",
                 old_ip or "unknown",
             )
     if not old_ip or not new_ip:
@@ -463,7 +463,7 @@ def execute_rotation() -> bool:
         return _rotation_failed(f"Public IP did not change ({old_ip})")
     detail = f"NordVPN rotation succeeded: {old_ip} -> {new_ip} (group={country or 'best'})"
     logger.info(
-        "[NordVPN] rotation 完成 (was_connected=%s, %s -> %s)",
+        "[NordVPN] rotation hoàn tất (was_connected=%s, %s -> %s)",
         was_connected,
         old_ip,
         new_ip,
@@ -488,10 +488,10 @@ def ensure_vpn_ready() -> bool:
     if not _cfg_attr("NORDVPN_ENABLED", False):
         return False
     if not is_service_running():
-        logger.warning("[NordVPN] nordvpn-service 未运行")
+        logger.warning("[NordVPN] nordvpn-service không chạy")
         return False
     if not is_connected():
-        logger.warning("[NordVPN] NordLynx 未连接")
+        logger.warning("[NordVPN] NordLynx chưa kết nối")
         return False
-    logger.info("[NordVPN] VPN 就绪")
+    logger.info("[NordVPN] VPN đã sẵn sàng")
     return True

@@ -104,7 +104,7 @@ missing@example.com
         with (
             patch("core.account_plan_import.db.mark_account_plan_login_pending", return_value=True),
             patch(
-                "core.account_plan_import.db.get_account",
+                "core.account_plan_import.db.get_account_token_snapshot",
                 return_value={"id": 9, "email": "missing@example.com", "access_token": "saved-token"},
             ),
         ):
@@ -227,7 +227,7 @@ missing@example.com
                 side_effect=lambda account_id, **kwargs: credential_updates.append((account_id, kwargs)) or True,
             ),
             patch(
-                "core.account_plan_import.db.get_account",
+                "core.account_plan_import.db.get_account_token_snapshot",
                 return_value={"id": 7, "email": "known@example.com", "access_token": "saved-token"},
             ),
         ):
@@ -257,7 +257,7 @@ missing@example.com
         with (
             patch("core.account_plan_import.db.mark_account_plan_login_pending", return_value=True),
             patch(
-                "core.account_plan_import.db.get_account",
+                "core.account_plan_import.db.get_account_token_snapshot",
                 return_value={"id": 7, "email": "retry@example.com", "access_token": "old-token"},
             ),
         ):
@@ -290,7 +290,7 @@ missing@example.com
         with (
             patch("core.account_plan_import.db.mark_account_plan_login_pending", return_value=True),
             patch(
-                "core.account_plan_import.db.get_account",
+                "core.account_plan_import.db.get_account_token_snapshot",
                 return_value={"id": 7, "email": "known@example.com", "access_token": "saved-token"},
             ),
         ):
@@ -358,6 +358,7 @@ missing@example.com
             patch("core.account_plan_import.selected_account_proxy", side_effect=selected_route),
             patch("core.browser_profile.open_browser_profile", return_value=profile) as open_profile,
             patch("core.account_security._login_and_get_access_token", return_value="saved-token"),
+            patch("core.account_plan_import.db.get_account_token_snapshot", return_value={"token_generation": None}),
             patch("core.account_plan_import.db.update_account_access_token", return_value=True),
         ):
             result = _login_and_save_account(
@@ -386,6 +387,7 @@ missing@example.com
         with (
             patch("core.account_plan_import.selected_account_proxy", side_effect=selected_route),
             patch("core.browser_profile.open_browser_profile", return_value=profile),
+            patch("core.account_plan_import.db.get_account_token_snapshot", return_value={"token_generation": None}),
             patch(
                 "core.account_security._login_and_get_access_token",
                 side_effect=RuntimeError("AccountUnusableError: OpenAI đã khóa tài khoản (account_deactivated)"),

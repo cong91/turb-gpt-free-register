@@ -589,6 +589,41 @@ class BrowserTwofaLoginTests(unittest.TestCase):
         )
         fetch_session.assert_called_once_with(driver, timeout=120)
 
+    def test_email_otp_click_failure_logs_only_exception_type(self):
+        from unittest.mock import Mock
+
+        driver = Mock(current_url="https://auth.openai.com/login")
+        with (
+            patch("core.browser_twofa_login._safe_get"),
+            patch("core.browser_twofa_login.human_delay"),
+            patch("core.browser_twofa_login._page_warmup"),
+            patch("core.browser_twofa_login._maybe_accept"),
+            patch("core.browser_twofa_login._wait_for_browser_challenge"),
+            patch("core.browser_twofa_login._has_access_token", return_value=False),
+            patch("core.browser_twofa_login.is_login_code_entry", return_value=True),
+            patch("core.browser_twofa_login._login_factor_state", return_value="email_otp"),
+            patch("core.browser_twofa_login.choose_login_password", return_value=False),
+            patch("core.browser_twofa_login.wait_for_otp", return_value="fixture-otp"),
+            patch("core.browser_twofa_login._clear_otp_inputs"),
+            patch("core.browser_twofa_login._type_otp"),
+            patch(
+                "core.browser_twofa_login._click_continue",
+                side_effect=ValueError("sensitive-fixture-marker"),
+            ),
+            patch("core.browser_twofa_login._wait_after_email_otp_submit", return_value="accepted"),
+            patch("core.browser_twofa_login.acknowledge_verification_code"),
+            patch(
+                "core.browser_twofa_login._fetch_session_after_workspace",
+                return_value={"accessToken": "fixture-token"},
+            ),
+            self.assertLogs("core.browser_twofa_login", level="DEBUG") as captured,
+        ):
+            result = _login_existing_account(driver, "user@example.com", "fixture-password")
+
+        self.assertEqual(result["accessToken"], "fixture-token")
+        self.assertTrue(any("ValueError" in line for line in captured.output))
+        self.assertNotIn("sensitive-fixture-marker", "\n".join(captured.output))
+
 
 class BrowserTwofaWorkspaceChooserTests(unittest.TestCase):
     """Multi-workspace accounts stop at /workspace; the personal entry must win."""

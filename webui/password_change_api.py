@@ -155,7 +155,7 @@ def _persist_password_progress_batch(batch_id: str, public_results: list[dict]) 
     try:
         batch = db.save_personal_info_change_batch(batch_id, "password", public_results)
     except Exception as exc:
-        logger.exception("保存密码修改批次失败: batch=%s", batch_id)
+        logger.exception("Không thể lưu lô đổi mật khẩu: batch=%s", batch_id)
         with _progress_lock:
             current = _password_progress.get(batch_id)
             if current:
@@ -413,7 +413,7 @@ def register_password_change_routes(app) -> None:
         try:
             _start_password_progress_batch(batch_id, items, workers)
         except Exception as exc:
-            logger.exception("启动密码修改批次失败: batch=%s", batch_id)
+            logger.exception("Không thể bắt đầu lô đổi mật khẩu: batch=%s", batch_id)
             with _progress_lock:
                 job = _password_progress.get(batch_id)
                 if job:
@@ -491,7 +491,7 @@ def register_password_change_routes(app) -> None:
         try:
             _start_password_retry(batch_id, index, item)
         except Exception as exc:
-            logger.exception("启动密码修改手动重试失败: batch=%s index=%s", batch_id, index)
+            logger.exception("Không thể bắt đầu thử lại thao tác đổi mật khẩu theo yêu cầu thủ công: batch=%s index=%s", batch_id, index)
             with _progress_lock:
                 batch = _password_progress.get(batch_id)
                 if batch:
@@ -553,7 +553,7 @@ def register_password_change_routes(app) -> None:
         try:
             _start_password_retry_failed(batch_id, row_indexes, items, workers)
         except Exception as exc:
-            logger.exception("启动密码重试失败批次: batch=%s", batch_id)
+            logger.exception("Không thể bắt đầu thử lại các lượt đổi mật khẩu đã thất bại: batch=%s", batch_id)
             with _progress_lock:
                 batch = _password_progress.get(batch_id)
                 if batch:

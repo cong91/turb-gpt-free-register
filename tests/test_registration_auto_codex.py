@@ -38,6 +38,7 @@ class RegistrationAutoCodexTests(unittest.TestCase):
             stack.enter_context(patch.object(main._twofa_cfg, "ENABLE_2FA", True))
             stack.enter_context(patch.object(main._protocol_cfg, "CHATGPT_ANON_BOOTSTRAP_ENABLED", False))
             stack.enter_context(patch.object(main._protocol_cfg, "CHATGPT_AUTH_BOOTSTRAP_ENABLED", False))
+            stack.enter_context(patch.object(main._protocol_cfg, "SEND_SENTINEL_ON_EMAIL_OTP_VALIDATE", False))
             stack.enter_context(patch.object(main, "BrowserSession", return_value=session))
             stack.enter_context(
                 patch(
@@ -69,9 +70,30 @@ class RegistrationAutoCodexTests(unittest.TestCase):
                 )
             )
             checkpoint_account_data = stack.enter_context(
-                patch.object(main, "checkpoint_account_data", return_value=7)
+                patch("core.account_persistence.checkpoint_account_data", return_value=7)
             )
-            stack.enter_context(patch.object(main, "setup_2fa_for_registration", return_value="TOTPSECRET"))
+            snapshot = {
+                "email": "user@example.com",
+                "registration_password": "",
+                "twofa_generation": None,
+                "credential_generation": None,
+            }
+            claimed = {**snapshot, "twofa_generation": "setup-generation"}
+            stack.enter_context(
+                patch.object(main.db, "get_account", side_effect=[snapshot, claimed])
+            )
+            stack.enter_context(
+                patch.object(
+                    main.db,
+                    "claim_twofa_change",
+                    return_value={"account_id": 7, "created": False, "generation": "setup-generation"},
+                )
+            )
+            stack.enter_context(patch.object(main.db, "finish_twofa_setup", return_value=True))
+            stack.enter_context(patch.object(main.db, "update_twofa_setup_metadata", return_value=True))
+            stack.enter_context(patch.object(main.db, "finalize_twofa_setup", return_value=True))
+            stack.enter_context(patch("core.account_archive._append_batch_archive", return_value="batch"))
+            stack.enter_context(patch.object(main, "setup_2fa", return_value="TOTPSECRET"))
             stack.enter_context(
                 patch(
                     "core.registration_auto_codex.run_registration_auto_codex",
@@ -84,7 +106,7 @@ class RegistrationAutoCodexTests(unittest.TestCase):
                     return_value={"status": "success", "ok": True},
                 )
             )
-            stack.enter_context(patch.object(main, "save_account_data", return_value=8))
+            stack.enter_context(patch("core.account_persistence.save_account_data", return_value=8))
             stack.enter_context(patch("core.email_provider.resolve_email_source", return_value="otpmail"))
             stack.enter_context(patch("core.flow_trigger.trigger_flow", return_value={"status": "skipped", "ok": False}))
             stack.enter_context(patch.object(main, "human_delay"))
@@ -111,13 +133,13 @@ class RegistrationAutoCodexTests(unittest.TestCase):
 
     @patch("core.plan_check_service.enqueue_account_plan_check")
     @patch("core.email_provider.mark_email_consumed", return_value=True)
-    @patch("core.account_export._append_batch_archive", return_value="batch")
+    @patch("core.account_archive._append_batch_archive", return_value="batch")
     @patch("core.db.insert_account", return_value=7)
     def test_synchronous_registration_does_not_enqueue_a_second_plan_task(
         self, insert_account, _archive, _mark_consumed, enqueue_plan
     ):
         from config import register as register_config
-        from core.account_export import save_account_data
+        from core.account_persistence import save_account_data
 
         with (
             patch.object(register_config, "AUTO_PLAN_CHECK_AFTER_REGISTER", True),
@@ -190,7 +212,7 @@ class RegistrationAutoCodexTests(unittest.TestCase):
 
         self.assertFalse(outcome["codex"]["ok"])
         self.assertEqual(outcome["codex"]["status"], "failed")
-        self.assertIn("占用", outcome["codex"]["message"])
+        self.assertIn("đang kiểm tra gói", outcome["codex"]["message"])
         run_codex.assert_not_called()
         claim_plan.assert_called_once_with(acc_id=7, trigger="registration_auto")
 

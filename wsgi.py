@@ -3,7 +3,9 @@ import logging
 
 from core import codex_retry_service, registration_service
 from webui.app import create_app
+from webui.twofa_access_logging import install_twofa_status_poll_filter
 
+install_twofa_status_poll_filter(logging.getLogger("gunicorn.access"))
 logger = logging.getLogger(__name__)
 
 def _initialize_app():

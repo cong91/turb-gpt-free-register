@@ -222,7 +222,7 @@ def _release_h_number(activation_id: str, http: CurlSession | None = None) -> di
             detail = json.dumps(failed, ensure_ascii=False)[:300]
             raise SmsProviderError(f"H release 失败 id={activation_id}: {detail}")
         released = data.get("released", data.get("updated", 0)) if isinstance(data, dict) else 0
-        logger.info(f"[SMS:H] 已释放号码 id={activation_id}, released={released}")
+        logger.info(f"[SMS:H] Đã giải phóng số điện thoại id={activation_id}, released={released}")
         _ACQUIRED_AT.pop(activation_id, None)
         return data
     finally:
@@ -241,7 +241,7 @@ def release_h_numbers(ids: list[str], http: CurlSession | None = None) -> dict:
         data = _post_h_json(http, "/api/admin/h/release", {"ids": ids})
         released = data.get("released", data.get("updated", 0)) if isinstance(data, dict) else 0
         failed = data.get("failed") if isinstance(data, dict) else []
-        logger.info(f"[SMS:H] 批量释放号码完成 released={released}, failed={len(failed) if isinstance(failed, list) else 0}")
+        logger.info(f"[SMS:H] Đã giải phóng hàng loạt số điện thoại released={released}, failed={len(failed) if isinstance(failed, list) else 0}")
         for activation_id in ids:
             _ACQUIRED_AT.pop(activation_id, None)
         return data
@@ -265,7 +265,7 @@ def _release_l_number(activation_id: str, http: CurlSession | None = None) -> di
             detail = json.dumps(failed, ensure_ascii=False)[:300]
             raise SmsProviderError(f"L release 失败 id={activation_id}: {detail}")
         released = data.get("released", data.get("updated", 0)) if isinstance(data, dict) else 0
-        logger.info(f"[SMS:L] 已释放号码 id={activation_id}, released={released}")
+        logger.info(f"[SMS:L] Đã giải phóng số điện thoại id={activation_id}, released={released}")
         _ACQUIRED_AT.pop(activation_id, None)
         return data
     finally:
@@ -284,7 +284,7 @@ def release_l_numbers(ids: list[str], http: CurlSession | None = None) -> dict:
         data = _post_l_json(http, "/api/admin/l/release", {"ids": ids})
         released = data.get("released", data.get("updated", 0)) if isinstance(data, dict) else 0
         failed = data.get("failed") if isinstance(data, dict) else []
-        logger.info(f"[SMS:L] 批量释放号码完成 released={released}, failed={len(failed) if isinstance(failed, list) else 0}")
+        logger.info(f"[SMS:L] Đã giải phóng hàng loạt số điện thoại released={released}, failed={len(failed) if isinstance(failed, list) else 0}")
         for activation_id in ids:
             _ACQUIRED_AT.pop(activation_id, None)
         return data
@@ -365,7 +365,7 @@ def acquire_number(
             _ACQUIRED_AT[activation_id] = time.time()
             _ACQUIRED_METADATA[activation_id] = metadata
             logger.info(
-                "[SMS:HeroSMS] 取号成功：lane=%s country=%s offerCost=%s activation_id=%s, phone=+%s",
+                "[SMS:HeroSMS] Đã lấy số điện thoại：lane=%s country=%s offerCost=%s activation_id=%s, phone=+%s",
                 metadata.get("lane_key") or "-",
                 metadata.get("country") or "-",
                 metadata.get("price") or "-",
@@ -387,7 +387,7 @@ def acquire_number(
             except viotp_sms_client.ViOtpClientError as exc:
                 raise _translate_viotp_error(exc) from exc
             _ACQUIRED_AT[activation_id] = time.time()
-            logger.info(f"[SMS:ViOTP] 取号成功：request_id={activation_id}, phone=+{phone}")
+            logger.info(f"[SMS:ViOTP] Đã lấy số điện thoại：request_id={activation_id}, phone=+{phone}")
             return activation_id, phone
 
         if _provider() == "l":
@@ -406,13 +406,13 @@ def acquire_number(
             phone = _normalize_l_phone(raw_phone)
             if raw_phone.strip() != phone or raw_prefix.strip():
                 logger.info(
-                    f"[SMS:L] 号码规范化：raw_phone={raw_phone!r}, "
+                    f"[SMS:L] Chuẩn hóa số điện thoại：raw_phone={raw_phone!r}, "
                     f"prefix={raw_prefix!r}, normalized=+{phone}"
                 )
             if not activation_id or not phone:
                 raise SmsProviderError(f"L take-phone 响应缺少 item.id/item.phone：{str(data)[:200]}")
             _ACQUIRED_AT[activation_id] = time.time()
-            logger.info(f"[SMS:L] 取号成功：id={activation_id}, phone=+{phone}")
+            logger.info(f"[SMS:L] Đã lấy số điện thoại：id={activation_id}, phone=+{phone}")
             return activation_id, phone
 
         if _provider() == "h":
@@ -438,14 +438,14 @@ def acquire_number(
             phone = _normalize_h_phone(raw_phone)
             if raw_phone.strip() != phone or raw_prefix.strip():
                 logger.info(
-                    f"[SMS:H] 号码规范化：raw_phone={raw_phone!r}, "
+                    f"[SMS:H] Chuẩn hóa số điện thoại：raw_phone={raw_phone!r}, "
                     f"prefix={raw_prefix!r}, normalized=+{phone}"
                 )
             if not activation_id or not phone:
                 raise SmsProviderError(f"H {api_path.rsplit('/', 1)[-1]} 响应缺少 item.id/item.phone：{str(data)[:200]}")
             _ACQUIRED_AT[activation_id] = time.time()
             logger.info(
-                f"[SMS:H] 取号成功：mode={mode}, api={api_path}, id={activation_id}, phone=+{phone}, "
+                f"[SMS:H] Đã lấy số điện thoại：mode={mode}, api={api_path}, id={activation_id}, phone=+{phone}, "
                 f"reused={bool(data.get('reused'))}, duplicate={bool(data.get('duplicate'))}"
             )
             return activation_id, phone
@@ -468,7 +468,7 @@ def acquire_number(
         activation_id = parts[1].strip()
         phone = parts[2].strip()
         _ACQUIRED_AT[activation_id] = time.time()
-        logger.info(f"[SMS] 取号成功：activation_id={activation_id}, phone=+{phone}")
+        logger.info(f"[SMS] Đã lấy số điện thoại：activation_id={activation_id}, phone=+{phone}")
         return activation_id, phone
     finally:
         if own_http:
@@ -511,7 +511,7 @@ def wait_for_sms_code(
     deadline = time.time() + total_wait
     try:
         provider = _provider()
-        logger.info(f"[SMS] 等待短信验证码 activation_id={activation_id}，最长 {total_wait}s...")
+        logger.info(f"[SMS] Đang chờ mã xác minh qua SMS activation_id={activation_id}， tối đa {total_wait}s...")
         round_no = 0
         hero_resend_requested = False
         while time.time() <= deadline:
@@ -524,8 +524,8 @@ def wait_for_sms_code(
             elapsed = max(0, int(total_wait - max(0, deadline - time.time())))
             remaining_before = max(0, int(deadline - time.time()))
             logger.info(
-                f"[SMS] 第 {round_no} 轮获取验证码 activation_id={activation_id}，"
-                f"已等 {elapsed}s，剩余约 {remaining_before}s"
+                f"[SMS] Lần {round_no}  lấy mã xác minh activation_id={activation_id}，"
+                f" đã chờ {elapsed}s， còn khoảng {remaining_before}s"
             )
             if provider == "hero":
                 try:
@@ -541,7 +541,7 @@ def wait_for_sms_code(
                     code = text.split(":", 1)[1].strip()
                     if not code:
                         raise SmsProviderError("HeroSMS 收到空验证码")
-                    logger.info(f"[SMS:HeroSMS] 第 {round_no} 轮收到验证码：{code}")
+                    logger.info(f"[SMS:HeroSMS] Lần {round_no} đã nhận được mã xác minh")
                     return code
                 if text == "STATUS_CANCEL":
                     raise SmsProviderError("HeroSMS 激活已被取消（STATUS_CANCEL）")
@@ -557,11 +557,11 @@ def wait_for_sms_code(
                     except hero_sms_client.HeroSmsClientError as exc:
                         raise _translate_hero_error(exc) from exc
                     hero_resend_requested = True
-                    logger.info(f"[SMS:HeroSMS] 已请求重发短信 activation_id={activation_id}")
+                    logger.info(f"[SMS:HeroSMS] Đã yêu cầu gửi lại SMS activation_id={activation_id}")
                 remaining = max(0, int(deadline - time.time()))
                 logger.info(
-                    f"[SMS:HeroSMS] 第 {round_no} 轮未收到验证码，状态={text}，"
-                    f"{interval}s 后重试（剩余 {remaining}s）"
+                    f"[SMS:HeroSMS] Lần {round_no}  chưa nhận được mã xác minh， trạng thái={text}，"
+                    f"{interval}s nữa sẽ thử lại（còn {remaining}s）"
                 )
                 if not _sleep_until_deadline(deadline, interval):
                     break
@@ -580,14 +580,14 @@ def wait_for_sms_code(
                 if status == 1:
                     if not code:
                         raise SmsProviderError("ViOTP 会话已完成但响应缺少 Code")
-                    logger.info(f"[SMS:ViOTP] 第 {round_no} 轮收到验证码：{code}")
+                    logger.info(f"[SMS:ViOTP] Lần {round_no} đã nhận được mã xác minh")
                     return code
                 if status == 2:
                     raise SmsCodeTimeout(f"ViOTP 会话已过期，request_id={activation_id}")
                 remaining = max(0, int(deadline - time.time()))
                 logger.info(
-                    f"[SMS:ViOTP] 第 {round_no} 轮未收到验证码，状态={status}，"
-                    f"{interval}s 后重试（剩余 {remaining}s）"
+                    f"[SMS:ViOTP] Lần {round_no}  chưa nhận được mã xác minh， trạng thái={status}，"
+                    f"{interval}s nữa sẽ thử lại（còn {remaining}s）"
                 )
                 if not _sleep_until_deadline(deadline, interval):
                     break
@@ -599,12 +599,12 @@ def wait_for_sms_code(
                 raw = str(data.get("raw") or "").strip()
                 status = str((data.get("item") or {}).get("status") or "").strip()
                 if code:
-                    logger.info(f"[SMS:L] 第 {round_no} 轮收到验证码：{code}")
+                    logger.info(f"[SMS:L] Lần {round_no} đã nhận được mã xác minh")
                     return code
                 remaining = max(0, int(deadline - time.time()))
                 logger.info(
-                    f"[SMS:L] 第 {round_no} 轮未收到验证码，状态={status or raw or 'WAIT'}，"
-                    f"{interval}s 后重试（剩余 {remaining}s）"
+                    f"[SMS:L] Lần {round_no}  chưa nhận được mã xác minh， trạng thái={status or raw or 'WAIT'}，"
+                    f"{interval}s nữa sẽ thử lại（còn {remaining}s）"
                 )
                 if not _sleep_until_deadline(deadline, interval):
                     break
@@ -616,12 +616,12 @@ def wait_for_sms_code(
                 raw = str(data.get("raw") or "").strip()
                 status = str((data.get("item") or {}).get("status") or "").strip()
                 if code:
-                    logger.info(f"[SMS:H] 第 {round_no} 轮收到验证码：{code}")
+                    logger.info(f"[SMS:H] Lần {round_no} đã nhận được mã xác minh")
                     return code
                 remaining = max(0, int(deadline - time.time()))
                 logger.info(
-                    f"[SMS:H] 第 {round_no} 轮未收到验证码，状态={status or raw or 'WAIT'}，"
-                    f"{interval}s 后重试（剩余 {remaining}s）"
+                    f"[SMS:H] Lần {round_no}  chưa nhận được mã xác minh， trạng thái={status or raw or 'WAIT'}，"
+                    f"{interval}s nữa sẽ thử lại（còn {remaining}s）"
                 )
                 if not _sleep_until_deadline(deadline, interval):
                     break
@@ -631,13 +631,13 @@ def wait_for_sms_code(
 
             if text.startswith("STATUS_OK:"):
                 code = text.split(":", 1)[1].strip()
-                logger.info(f"[SMS] 第 {round_no} 轮收到验证码：{code}")
+                logger.info(f"[SMS] Lần {round_no} đã nhận được mã xác minh")
                 return code
             if text == "STATUS_CANCEL":
                 raise SmsProviderError("激活已被取消（STATUS_CANCEL）")
             # STATUS_WAIT_CODE / STATUS_WAIT_RETRY:* / STATUS_WAIT_RESEND → 继续等
             remaining = max(0, int(deadline - time.time()))
-            logger.info(f"[SMS] 第 {round_no} 轮未收到验证码，状态={text}，{interval}s 后重试（剩余 {remaining}s）")
+            logger.info(f"[SMS] Lần {round_no}  chưa nhận được mã xác minh， trạng thái={text}，{interval}s nữa sẽ thử lại（còn {remaining}s）")
             if not _sleep_until_deadline(deadline, interval):
                 break
 
@@ -675,10 +675,10 @@ def set_status(activation_id: str, status: int, http: CurlSession | None = None)
             except hero_sms_client.HeroSmsClientError as exc:
                 raise _translate_hero_error(exc) from exc
         if provider == "viotp":
-            logger.debug(f"[SMS:ViOTP] 忽略状态设置 request_id={activation_id}, status={status}")
+            logger.debug(f"[SMS:ViOTP] Bỏ qua yêu cầu đặt trạng thái request_id={activation_id}, status={status}")
             return "OK"
         if provider in ("l", "h"):
-            logger.debug(f"[SMS:{provider.upper()}] 忽略状态设置 id={activation_id}, status={status}")
+            logger.debug(f"[SMS:{provider.upper()}] Bỏ qua yêu cầu đặt trạng thái id={activation_id}, status={status}")
             return "OK"
         return _request_grizzly(http, {"action": "setStatus", "status": str(status), "id": activation_id})
     finally:
@@ -694,31 +694,31 @@ def complete(activation_id: str, http: CurlSession | None = None) -> None:
     if _provider() == "hero":
         try:
             set_status(activation_id, 6, http=http)
-            logger.info(f"[SMS:HeroSMS] 已标记完成 activation_id={activation_id}")
+            logger.info(f"[SMS:HeroSMS] Đã đánh dấu hoàn tất activation_id={activation_id}")
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[SMS:HeroSMS] 标记完成失败（不影响结果）：{exc}")
+            logger.warning(f"[SMS:HeroSMS] Không thể đánh dấu hoàn tất（không ảnh hưởng đến kết quả）：{exc}")
         finally:
             _ACQUIRED_AT.pop(activation_id, None)
         return
     if _provider() == "viotp":
-        logger.info(f"[SMS:ViOTP] 会话由平台自动完成 request_id={activation_id}")
+        logger.info(f"[SMS:ViOTP] Nền tảng tự động hoàn tất phiên request_id={activation_id}")
         _ACQUIRED_AT.pop(activation_id, None)
         return
     if _provider() == "l":
-        logger.info(f"[SMS:L] 已完成 id={activation_id}")
+        logger.info(f"[SMS:L] Đã hoàn tất id={activation_id}")
         _ACQUIRED_AT.pop(activation_id, None)
         return
     if _provider() == "h":
         # H 成功 fetch-code 后后台会自动按多次收码策略重取；这里不 release。
-        logger.info(f"[SMS:H] 已完成 id={activation_id}")
+        logger.info(f"[SMS:H] Đã hoàn tất id={activation_id}")
         _ACQUIRED_AT.pop(activation_id, None)
         return
     try:
         set_status(activation_id, 6, http=http)
-        logger.info(f"[SMS] 已标记完成 activation_id={activation_id}")
+        logger.info(f"[SMS] Đã đánh dấu hoàn tất activation_id={activation_id}")
         _ACQUIRED_AT.pop(activation_id, None)
     except Exception as exc:  # noqa: BLE001
-        logger.warning(f"[SMS] 标记完成失败（不影响结果）：{exc}")
+        logger.warning(f"[SMS] Không thể đánh dấu hoàn tất（không ảnh hưởng đến kết quả）：{exc}")
 
 
 def _do_cancel_sync(activation_id: str, http_factory) -> None:
@@ -729,8 +729,8 @@ def _do_cancel_sync(activation_id: str, http_factory) -> None:
         if elapsed < _MIN_CANCEL_DELAY:
             wait = _MIN_CANCEL_DELAY - elapsed
             logger.info(
-                f"[SMS] 取消等待 GrizzlySMS 2 分钟限制：activation_id={activation_id}，"
-                f"还需等 {wait:.0f}s..."
+                f"[SMS] Chờ hủy theo giới hạn của GrizzlySMS 2 phút：activation_id={activation_id}，"
+                f" còn phải chờ {wait:.0f}s..."
             )
             time.sleep(wait)
 
@@ -740,16 +740,16 @@ def _do_cancel_sync(activation_id: str, http_factory) -> None:
         for attempt in range(1, 3):
             try:
                 set_status(activation_id, 8, http=http)
-                logger.info(f"[SMS] 已取消 activation_id={activation_id}")
+                logger.info(f"[SMS] Đã hủy activation_id={activation_id}")
                 _ACQUIRED_AT.pop(activation_id, None)
                 return
             except Exception as exc:  # noqa: BLE001
                 if attempt == 1:
-                    logger.warning(f"[SMS] 取消失败（{exc}），5s 后重试...")
+                    logger.warning(f"[SMS] Hủy thất bại（{exc}），5s nữa sẽ thử lại...")
                     time.sleep(5)
                 else:
                     logger.warning(
-                        f"[SMS] 取消最终失败（不影响结果，需到平台手动取消）：activation_id={activation_id}, {exc}"
+                        f"[SMS] Hủy thất bại sau các lần thử（không ảnh hưởng đến kết quả， cần hủy thủ công trên nền tảng）：activation_id={activation_id}, {exc}"
                     )
     finally:
         try:
@@ -795,32 +795,32 @@ def cancel(
                 daemon=True,
             )
             t.start()
-            logger.debug(f"[SMS:HeroSMS] 取消任务已派后台：activation_id={activation_id}")
+            logger.debug(f"[SMS:HeroSMS] Đã chuyển tác vụ hủy sang chạy nền：activation_id={activation_id}")
             return
         try:
             set_status(activation_id, 8, http=http)
-            logger.info(f"[SMS:HeroSMS] 已取消 activation_id={activation_id}")
+            logger.info(f"[SMS:HeroSMS] Đã hủy activation_id={activation_id}")
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[SMS:HeroSMS] 取消失败（不影响主流程）：{exc}")
+            logger.warning(f"[SMS:HeroSMS] Hủy thất bại（không ảnh hưởng đến quy trình chính）：{exc}")
         finally:
             _ACQUIRED_AT.pop(activation_id, None)
         return
     if _provider() == "viotp":
-        logger.info(f"[SMS:ViOTP] 平台不支持主动取消，等待会话自动过期 request_id={activation_id}")
+        logger.info(f"[SMS:ViOTP] Nền tảng không hỗ trợ hủy chủ động， chờ phiên tự hết hạn request_id={activation_id}")
         _ACQUIRED_AT.pop(activation_id, None)
         return
     if _provider() == "l":
         try:
             _release_l_number(activation_id, http=http)
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[SMS:L] 释放号码失败（不影响主流程）：id={activation_id}, {type(exc).__name__}: {exc}")
+            logger.warning(f"[SMS:L] Không thể giải phóng số điện thoại（không ảnh hưởng đến quy trình chính）：id={activation_id}, {type(exc).__name__}: {exc}")
             _ACQUIRED_AT.pop(activation_id, None)
         return
     if _provider() == "h":
         try:
             _release_h_number(activation_id, http=http)
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[SMS:H] 释放号码失败（不影响主流程）：id={activation_id}, {type(exc).__name__}: {exc}")
+            logger.warning(f"[SMS:H] Không thể giải phóng số điện thoại（không ảnh hưởng đến quy trình chính）：id={activation_id}, {type(exc).__name__}: {exc}")
             _ACQUIRED_AT.pop(activation_id, None)
         return
 
@@ -835,4 +835,4 @@ def cancel(
         daemon=True,
     )
     t.start()
-    logger.debug(f"[SMS] 取消任务已派后台：activation_id={activation_id}")
+    logger.debug(f"[SMS] Đã chuyển tác vụ hủy sang chạy nền：activation_id={activation_id}")

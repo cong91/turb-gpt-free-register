@@ -62,6 +62,10 @@ class SeleniumPageDriver:
         return list(self._driver.window_handles)
 
     @property
+    def page_load_timeout(self) -> float:
+        return self._driver.timeouts.page_load
+
+    @property
     def script_timeout(self):
         return self._script_timeout
 
@@ -88,7 +92,7 @@ def _enable_performance_logging(options) -> None:
     try:
         options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
     except Exception as exc:  # noqa: BLE001
-        logger.debug("当前 Selenium 选项不支持 performance log：%s", exc)
+        logger.debug("Các tùy chọn của Selenium hiện không hỗ trợ performance log：%s", exc)
 
 
 def center_browser_window(driver) -> None:
@@ -110,9 +114,9 @@ def center_browser_window(driver) -> None:
         x = int(work_area.left + max(0, (work_area.right - work_area.left - width) // 2))
         y = int(work_area.top + max(0, (work_area.bottom - work_area.top - height) // 2))
         driver.set_window_position(x, y)
-        logger.info("浏览器窗口已居中：x=%s y=%s width=%s height=%s", x, y, width, height)
+        logger.info("Đã căn giữa cửa sổ trình duyệt：x=%s y=%s width=%s height=%s", x, y, width, height)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("浏览器窗口居中失败，继续执行：%s", exc)
+        logger.warning("Không căn giữa được cửa sổ trình duyệt， tiếp tục thực thi：%s", exc)
 
 
 def apply_automation_mask(driver) -> None:
@@ -138,6 +142,6 @@ def apply_automation_mask(driver) -> None:
             driver.execute_script(script)
         except Exception:  # noqa: BLE001, S110
             pass
-        logger.info("%s 已注入浏览器自动化特征弱化脚本", _log_prefix(driver))
+        logger.info("%s Đã chèn script giúp giảm dấu hiệu tự động hóa của trình duyệt", _log_prefix(driver))
     except Exception as exc:  # noqa: BLE001
-        logger.debug("注入自动化特征弱化脚本失败：%s", exc)
+        logger.debug("Không chèn được script giúp giảm dấu hiệu tự động hóa：%s", exc)

@@ -134,7 +134,9 @@ class _SessionRequest:
     def __init__(self):
         self.calls = []
 
-    def get(self, url, *, timeout):
+    def get(self, url, *, timeout, max_redirects):
+        if max_redirects != 0:
+            raise AssertionError("session requests must not follow redirects")
         self.calls.append((url, timeout))
         return _SessionResponse()
 

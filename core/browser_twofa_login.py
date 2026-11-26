@@ -9,8 +9,17 @@ from config import twofa as _twofa_cfg
 from core.browser_challenge import (
     wait_for_browser_challenge as _wait_for_browser_challenge,
 )
+from core.browser_chatgpt_session import (
+    _fetch_chatgpt_session,
+    is_chatgpt_session_landing,
+)
 from core.browser_failure_policy import (
     raise_if_account_unusable as _raise_if_account_unusable,
+)
+from core.browser_login_password_choice import (
+    choose_login_password,
+    has_login_password_form,
+    is_login_code_entry,
 )
 from core.browser_page_actions import (
     _clear_otp_inputs,
@@ -33,10 +42,7 @@ from core.email_provider import (
     wait_for_otp,
 )
 from core.humanize import delay as human_delay
-from core.registration_flow import (
-    _fetch_chatgpt_session,
-    _submit_email_and_wait_next,
-)
+from core.registration_flow import _submit_email_and_wait_next
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +64,13 @@ _PERSONAL_WORKSPACE_MARKERS = (
 )
 
 
+class LoginEmailOtpRequiredError(RuntimeError):
+    """The current credentials cannot satisfy the required email challenge."""
+
+    def __init__(self) -> None:
+        super().__init__("已有账号登录还需要邮箱验证码，不能使用 authenticator TOTP 代替")
+
+
 def _clear_stale_browser_auth_state(driver) -> None:
     """Clear provider-owned auth storage before reusing a stale browser shell."""
     delete_cookies = getattr(driver, "delete_all_cookies", None)
@@ -65,20 +78,20 @@ def _clear_stale_browser_auth_state(driver) -> None:
         try:
             delete_cookies()
         except Exception as exc:  # noqa: BLE001 - storage cleanup is best effort.
-            logger.debug("[Browser 2FA] cookie cleanup failed: %s", exc)
+            logger.debug("[Browser 2FA] cookie cleanup failed: %s", type(exc).__name__)
     context = getattr(driver, "context", None)
     clear_cookies = getattr(context, "clear_cookies", None)
     if callable(clear_cookies):
         try:
             clear_cookies()
         except Exception as exc:  # noqa: BLE001 - storage cleanup is best effort.
-            logger.debug("[Browser 2FA] Playwright cookie cleanup failed: %s", exc)
+            logger.debug("[Browser 2FA] Playwright cookie cleanup failed: %s", type(exc).__name__)
     execute_script = getattr(driver, "execute_script", None)
     if callable(execute_script):
         try:
             execute_script("window.localStorage?.clear(); window.sessionStorage?.clear();")
         except Exception as exc:  # noqa: BLE001 - storage cleanup is best effort.
-            logger.debug("[Browser 2FA] web storage cleanup failed: %s", exc)
+            logger.debug("[Browser 2FA] web storage cleanup failed: %s", type(exc).__name__)
 
 
 def _find_login_password_controls(
@@ -158,22 +171,31 @@ def _request_login_password_submit(driver) -> bool:
     return bool(result)
 
 
+def _login_factor_state(driver) -> str:
+    from core.browser_credential_login import classify_login_state
+
+    try:
+        return classify_login_state(driver)
+    except Exception:  # noqa: BLE001 - adapters can lose their page during navigation.
+        logger.debug("[Browser 2FA] Không thể đọc trạng thái biểu mẫu đăng nhập")
+        return "unknown"
+
+
 def _password_submit_state(driver) -> str:
     """Classify the page after submitting an existing-account password."""
+    if is_chatgpt_session_landing(str(getattr(driver, "current_url", "") or "")):
+        return "next"  # The session reader confirms the browser's authenticated landing.
     if _has_access_token(driver, timeout_ms=1000):
         return "logged_in"
-    try:
-        from core.browser_credential_login import classify_login_state
-
-        authenticator_state = classify_login_state(driver)
-        if authenticator_state in {"totp", "totp_invalid"}:
-            return authenticator_state
-    except Exception:
-        logger.debug("[Browser 2FA] authenticator state probe failed", exc_info=True)
+    state = _login_factor_state(driver)
+    if state in {"totp", "totp_invalid", "password_invalid"}:
+        return state
+    if state in {"email_otp", "email_otp_invalid"}:
+        return "login_password" if has_login_password_form(driver) else state
+    if state == "password" or _is_login_password_page(driver):
+        return "login_password"
     if _is_email_verification_page(driver):
         return "otp"
-    if _is_login_password_page(driver):
-        return "login_password"
     return "next"
 
 
@@ -212,7 +234,7 @@ def _login_password(driver, password: str, timeout: int = 30) -> str:
             initial_url = str(getattr(driver, "current_url", "") or "")
             _human_click(driver, submit_result["button"], label="password_submit")
             logger.info(
-                "[Browser 2FA] 已点击已有账号密码 Continue：detail=%s",
+                "[Browser 2FA] Tại bước nhập mật khẩu của tài khoản hiện có đã bấm nút Continue：detail=%s",
                 {k: v for k, v in submit_result.items() if k not in {"input", "button"}},
             )
             state = _wait_for_password_submit_state(driver, timeout=min(10.0, max(0.0, end - time.time())))
@@ -220,7 +242,7 @@ def _login_password(driver, password: str, timeout: int = 30) -> str:
                 return state
 
             logger.warning(
-                "[Browser 2FA] 密码 Continue 点击后仍停留密码页，改用原生 form submit：url=%s",
+                "[Browser 2FA] Nút Continue đã được bấm nhưng vẫn ở trang mật khẩu， chuyển sang gọi trực tiếp form submit：url=%s",
                 initial_url,
             )
             if _request_login_password_submit(driver):
@@ -264,19 +286,13 @@ def _submit_existing_account_totp(driver, totp_secret: str, timeout: int = 20) -
                 if attempt == 0:
                     break
                 return state
-            if state == "totp" or (
-                state in {"email_otp", "unknown"}
-                and _is_email_verification_page(driver)
+            if state in {"totp", "ambiguous_code"} or (
+                state == "unknown" and _is_email_verification_page(driver)
             ):
-                # OpenAI can render the authenticator form with only a generic
-                # one-time-code input and no `/mfa` marker. Keep waiting for
-                # the supplied TOTP submission instead of classifying it as
-                # a mailbox OTP flow.
+                # A generic code field can remain mounted during TOTP submission.
                 time.sleep(0.25)
                 continue
-            if state != "totp":
-                return state
-            time.sleep(0.25)
+            return state
         if attempt == 0:
             end = time.monotonic() + max(1.0, float(timeout))
     return "totp_invalid"
@@ -290,6 +306,12 @@ def _finish_existing_account_totp(
 ) -> dict:
     """Submit the supplied factor and fetch the authenticated browser session."""
     state = _submit_existing_account_totp(driver, totp_secret)
+    if state in {"email_otp", "email_otp_invalid"}:
+        raise LoginEmailOtpRequiredError()
+    if state == "untrusted" and is_chatgpt_session_landing(str(getattr(driver, "current_url", "") or "")):
+        # The login classifier only recognizes auth pages. Verify the session
+        # instead of counting the app or callback URL as a successful login.
+        state = "unknown"
     if state in {"logged_in", "accepted", "unknown"}:
         session_info = _fetch_session_after_workspace(driver, timeout=timeout)
         if not session_info.get("accessToken"):
@@ -358,11 +380,11 @@ def _select_personal_workspace(driver) -> bool:
             list(_PERSONAL_WORKSPACE_MARKERS),
         ) or {}
     except Exception as exc:  # noqa: BLE001 - the caller retries the whole login.
-        logger.warning("[Browser 2FA] 工作区选择页探测失败: %s: %s", type(exc).__name__, exc)
+        logger.warning("[Browser 2FA] Không thể kiểm tra trang chọn không gian làm việc: %s", type(exc).__name__)
         return False
     if not result.get("ok"):
         logger.warning(
-            "[Browser 2FA] 工作区选择页未找到个人工作区: %s",
+            "[Browser 2FA] Không tìm thấy không gian làm việc cá nhân trên trang chọn: %s",
             {k: v for k, v in result.items() if k != "ok"},
         )
         return False
@@ -373,10 +395,10 @@ def _select_personal_workspace(driver) -> bool:
             value = str(element.get_attribute("value") or "")
             if value and value == str(result.get("value") or ""):
                 _human_click(driver, element, label="workspace_select")
-                logger.info("[Browser 2FA] 已选择个人工作区: %s", result.get("text"))
+                logger.info("[Browser 2FA] Đã chọn không gian làm việc cá nhân: %s", result.get("text"))
                 return True
     except Exception as exc:  # noqa: BLE001 - fall back to the JS click below.
-        logger.debug("[Browser 2FA] 工作区按钮人工化点击失败，回退脚本点击: %s", exc)
+        logger.debug("[Browser 2FA] Không bấm được nút chọn không gian làm việc bằng thao tác mô phỏng: %s", type(exc).__name__)
     try:
         clicked = driver.execute_script(
             """
@@ -392,10 +414,10 @@ def _select_personal_workspace(driver) -> bool:
             result.get("value"),
         )
     except Exception as exc:  # noqa: BLE001 - the caller retries the whole login.
-        logger.warning("[Browser 2FA] 工作区按钮脚本点击失败: %s: %s", type(exc).__name__, exc)
+        logger.warning("[Browser 2FA] Không bấm được nút chọn không gian làm việc bằng script: %s", type(exc).__name__)
         return False
     if clicked:
-        logger.info("[Browser 2FA] 已选择个人工作区: %s", result.get("text"))
+        logger.info("[Browser 2FA] Đã chọn không gian làm việc cá nhân: %s", result.get("text"))
     return bool(clicked)
 
 
@@ -409,7 +431,7 @@ def _complete_workspace_chooser(driver, timeout: int = _WORKSPACE_CHOOSER_TIMEOU
         if not attempted:
             attempted = _select_personal_workspace(driver)
         time.sleep(0.5)
-    logger.warning("[Browser 2FA] 工作区选择页等待超时，仍未离开: url=%s", getattr(driver, "current_url", ""))
+    logger.warning("[Browser 2FA] Hết thời gian chờ rời trang chọn không gian làm việc; trang vẫn chưa được xác nhận.")
     return attempted
 
 
@@ -441,6 +463,7 @@ def _login_existing_account(
     quay lại trang about-you để hoàn tất profile trước khi cấp session.
     """
     current_totp_secret = str(totp_secret or "").strip()
+    otp_after_ts = time.time()
     # Auth pages may render slowly after navigation; warm the page, wait for
     # challenge completion, then locate the email control through the shared port.
     _safe_get(
@@ -485,22 +508,33 @@ def _login_existing_account(
             raise RuntimeError("已有账号登录成功但未拿到 accessToken")
         return session_info
     otp_before_code = None
-    if not current_totp_secret:
-        otp_before_code = snapshot_verification_code(
+    if is_login_code_entry(driver):
+        next_state = "otp"
+    else:
+        if not current_totp_secret:
+            otp_before_code = snapshot_verification_code(
+                email,
+                stage="twofa_login_email_request",
+            )
+        otp_after_ts = time.time()
+        next_state = _submit_email_and_wait_next(
+            driver,
             email,
-            stage="twofa_login_email_request",
+            attempts=3,
+            allow_login_password=True,
         )
-    next_state = _submit_email_and_wait_next(
-        driver,
-        email,
-        attempts=3,
-        allow_login_password=True,
-    )
-    if current_totp_secret and next_state == "otp":
-        # Existing accounts with a supplied factor must never consume a
-        # mailbox code.  Auth pages sometimes expose only a generic
-        # `one-time-code` input, so use the caller-provided TOTP directly.
-        next_state = "totp"
+    if next_state == "otp":
+        factor_state = _login_factor_state(driver)
+        if factor_state not in {"totp", "totp_invalid"} and (password or "").strip():
+            # Look again after waiting for the initial code screen to render.
+            factor_state = "login_password" if choose_login_password(driver) else _login_factor_state(driver)
+        if factor_state in {"login_password", "totp", "totp_invalid"}:
+            next_state = factor_state
+        elif factor_state in {"email_otp", "email_otp_invalid"}:
+            next_state = "email_otp"
+        elif current_totp_secret:
+            # Some authenticator screens only expose a generic code field.
+            next_state = "totp"
     if next_state in {"totp", "totp_invalid"}:
         return _finish_existing_account_totp(
             driver,
@@ -509,8 +543,15 @@ def _login_existing_account(
             current_totp_secret,
         )
     if next_state in ("login_password", "password"):
+        if not (password or "").strip():
+            raise RuntimeError("已有账号登录需要密码，但未提供密码")
+        otp_after_ts = time.time()
         password_state = _login_password(driver, password)
-        if password_state == "logged_in":
+        if password_state == "password_invalid":
+            raise RuntimeError("已有账号登录密码验证失败")
+        if password_state == "logged_in" or (
+            password_state == "next" and is_chatgpt_session_landing(str(getattr(driver, "current_url", "") or ""))
+        ):
             session_info = _fetch_session_after_workspace(driver, timeout=timeout)
             if not session_info.get("accessToken"):
                 raise RuntimeError("已有账号登录成功但未拿到 accessToken")
@@ -518,7 +559,8 @@ def _login_existing_account(
         if current_totp_secret and password_state == "otp":
             password_state = "totp"
         if current_totp_secret and password_state == "next" and _is_email_verification_page(driver):
-            password_state = "totp"
+            factor_state = _login_factor_state(driver)
+            password_state = "email_otp" if factor_state in {"email_otp", "email_otp_invalid"} else "totp"
         if password_state in {"totp", "totp_invalid"}:
             return _finish_existing_account_totp(
                 driver,
@@ -548,7 +590,9 @@ def _login_existing_account(
                 if not session_info.get("accessToken"):
                     raise RuntimeError("已有账号登录成功但未拿到 accessToken")
                 return session_info
-        if password_state != "otp" and not _is_email_verification_page(driver):
+        if password_state in {"email_otp", "email_otp_invalid"}:
+            next_state = "email_otp"
+        elif password_state != "otp" and not _is_email_verification_page(driver):
             raise RuntimeError(
                 "登录密码提交后未进入邮箱验证码页"
                 f"：state={password_state} url={getattr(driver, 'current_url', '')}"
@@ -560,11 +604,10 @@ def _login_existing_account(
         return session_info
 
     if current_totp_secret:
-        raise RuntimeError(
-            "已有账号登录未进入 authenticator TOTP 页面；拒绝改用邮箱 OTP"
-        )
+        if next_state == "email_otp":
+            raise LoginEmailOtpRequiredError()
+        raise RuntimeError("已有账号登录未进入 authenticator TOTP 页面；拒绝改用邮箱 OTP")
 
-    otp_after_ts = time.time()
     current_otp = None
     previous_submitted_otp = None
     for attempt in range(1, 4):
@@ -583,11 +626,14 @@ def _login_existing_account(
         try:
             _click_continue(driver)
         except Exception as exc:  # noqa: BLE001 - page state polling is authoritative.
-            logger.debug("[Browser 2FA] email OTP submit click unavailable: %s", exc)
+            logger.debug(
+                "[Browser 2FA] email OTP submit click unavailable: %s",
+                type(exc).__name__,
+            )
         outcome = _wait_after_email_otp_submit(driver, timeout=15)
         if outcome != "accepted" and not _is_email_verification_page(driver):
             logger.info(
-                "[Browser 2FA] OTP 提交后页面已离开验证码页，跳过 resend 并继续读取登录态"
+                "[Browser 2FA] OTP đã được gửi và trình duyệt đã rời trang xác minh， bỏ qua resend và tiếp tục đọc trạng thái đăng nhập"
             )
             outcome = "accepted"
         if outcome == "accepted":
@@ -608,7 +654,7 @@ def _login_existing_account(
         otp_after_ts = time.time()
         previous_submitted_otp = current_otp
         current_otp = None
-        logger.warning("[Browser 2FA] 已有账号登录 OTP 失败，准备重新获取：%s/3", attempt + 1)
+        logger.warning("[Browser 2FA] Đăng nhập tài khoản hiện có bằng OTP thất bại， chuẩn bị lấy mã mới：%s/3", attempt + 1)
 
     session_info = _fetch_session_after_workspace(driver, timeout=timeout)
     if not session_info.get("accessToken"):

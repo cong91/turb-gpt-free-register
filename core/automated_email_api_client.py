@@ -300,7 +300,7 @@ def _new_mailbox_with_options(*, share: bool = False) -> list[AutomatedEmailAcco
     ]
     for account in accounts:
         _CONTEXT_CACHE[_cache_key(account.email)] = account
-    logger.info("[AutomatedEmailAPI] 已创建 Gmail mailbox，alias_count=%s", len(ordered))
+    logger.info("[AutomatedEmailAPI] Đã tạo Gmail mailbox，alias_count=%s", len(ordered))
     return accounts
 
 
@@ -441,10 +441,10 @@ def activate_email(email: str) -> bool:
         )
         payload = _parse_json(response, "/api/user/activate")
     except requests.RequestException as exc:
-        logger.debug("[AutomatedEmailAPI] 激活请求失败: %s", type(exc).__name__)
+        logger.debug("[AutomatedEmailAPI] Yêu cầu kích hoạt thất bại: %s", type(exc).__name__)
         return False
     if response.status_code != 200 or payload.get("code") not in (0, "0"):
-        logger.debug("[AutomatedEmailAPI] 激活未成功: HTTP %s", response.status_code)
+        logger.debug("[AutomatedEmailAPI] Kích hoạt không thành công: HTTP %s", response.status_code)
         return False
     return True
 

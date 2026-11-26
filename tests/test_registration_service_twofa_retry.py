@@ -163,7 +163,7 @@ class RegistrationServiceTwofaRetryTests(unittest.TestCase):
             result = registration_service.retry_job(source["id"], workers=1)
 
         self.assertTrue(result["ok"])
-        prepare.assert_called_once_with(1, scope="twofa_retry")
+        prepare.assert_not_called()
         self.assertEqual(result["retry_action"], "2fa")
         retry_job = db.get_job(result["job"]["id"])
         self.assertEqual(retry_job["job_type"], "twofa_retry")

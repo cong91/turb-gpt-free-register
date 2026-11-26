@@ -822,7 +822,7 @@ def _run_extract(
                     "message": reason,
                 }
                 db.update_account_extract(account_id, result)
-                logger.info("[提链] %s: %s", email, reason)
+                logger.info("[Trích xuất liên kết] %s: %s", email, reason)
                 return result
         if _mode() == "local":
             from core.pay153_provider_workflow import local_method_strategy
@@ -866,7 +866,7 @@ def _run_extract(
                         }),
                     )
                     db.update_account_extract(account_id, final)
-                    logger.info("[提链] 本地 PAY.153 成功: %s type=%s", email, link_type)
+                    logger.info("[Trích xuất liên kết] Cục bộ PAY.153 thành công: %s type=%s", email, link_type)
                     return final
                 except Exception as exc:
                     retry = attempt < max_attempts and _retryable_local_checkout_error(link_type, exc)
@@ -906,7 +906,7 @@ def _run_extract(
                         "link_type": link_type,
                         "message": message,
                     })
-                    logger.info("[提链] local checkout retry %s/%s for %s: %s", attempt, max_attempts, email, reason)
+                    logger.info("[Trích xuất liên kết] local checkout retry %s/%s for %s: %s", attempt, max_attempts, email, reason)
                     for scope, rotating_proxy in attempt_rotating_proxies:
                         if rotating_proxy is None:
                             continue
@@ -977,7 +977,7 @@ def _run_extract(
                     result = {}
                 final = {"ok": True, "status": "success", "job_id": job_id, "link_type": link_type, "result": result, "logs": logs}
                 db.update_account_extract(account_id, final)
-                logger.info("[提链] 成功: %s type=%s job=%s", email, link_type, job_id)
+                logger.info("[Trích xuất liên kết] Thành công: %s type=%s job=%s", email, link_type, job_id)
                 return final
             elif event == "error":
                 msg = _extract_error_message(data)
@@ -997,8 +997,8 @@ def _run_extract(
         try:
             db.update_account_extract(account_id, result)
         except Exception:
-            logger.exception("[提链] 写入失败状态异常: account_id=%s", account_id)
-        logger.exception("[提链] 失败: %s", email)
+            logger.exception("[Trích xuất liên kết] Ngoại lệ khi ghi trạng thái thất bại: account_id=%s", account_id)
+        logger.exception("[Trích xuất liên kết] Thất bại: %s", email)
         return result
     finally:
         for scope, rotating_proxy in rotating_proxies:

@@ -11,7 +11,15 @@ from config import roxybrowser as _roxy_cfg
 from core import codex_oauth as _codex_proto
 from core import sms_provider
 from core.browser_auth_actions import _click_passwordless_signup_if_present
+from core.browser_credential_login import classify_login_state
 from core.browser_email_entry import _submit_email_step, _type_email_address
+from core.browser_login_password_choice import (
+    LoginPasswordChoiceError,
+    choose_login_password,
+    has_login_password_form,
+    is_login_code_entry,
+    is_trusted_login_url,
+)
 from core.browser_page_actions import (
     _clear_otp_inputs,
     _click_any,
@@ -137,10 +145,10 @@ def _extract_callback_url_from_page(driver) -> str:
         """) or []
         for url in urls:
             if _is_callback_url(str(url)):
-                logger.info("[Codex][Browser] 已从浏览器性能记录提取 callback URL")
+                logger.info("[Codex][Browser] Đã dùng bản ghi hiệu năng của trình duyệt để trích xuất callback URL")
                 return str(url)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("[Codex][Browser] 从页面提取 callback URL 失败：%s", exc)
+        logger.debug("[Codex][Browser] Không trích xuất được callback URL từ trang：%s", exc)
     return ""
 
 
@@ -170,7 +178,7 @@ def _wait_for_callback(driver, timeout: int | None = None) -> str:
         try:
             current = str(driver.current_url or "")
             if current != last_url:
-                logger.debug("[Codex][Browser] 当前页面 URL 已变化")
+                logger.debug("[Codex][Browser] Đã phát hiện URL của trang hiện tại thay đổi")
                 last_url = current
             callback = _extract_callback_url_from_any_window(driver)
             if callback:
@@ -216,11 +224,11 @@ def _maybe_click_passwordless_after_email(driver, email: str, timeout: int = 18)
         try:
             if _is_email_verification_page(driver):
                 if clicked:
-                    logger.info("[Codex][Browser] 一次性验证码入口已进入邮箱验证码页")
+                    logger.info("[Codex][Browser] Đã vào trang xác minh email qua tùy chọn mã dùng một lần")
                 return
             url = str(driver.current_url or "")
             if url != last_url:
-                logger.info("[Codex][Browser] 提交邮箱后检测密码/OTP 跳转")
+                logger.info("[Codex][Browser] Dò chuyển hướng đến trang mật khẩu/OTP sau khi gửi email")
                 last_url = url
             lower = url.lower()
             if any(x in lower for x in ("phone", "workspace", "consent", "authorize", "localhost:1455")):
@@ -229,14 +237,14 @@ def _maybe_click_passwordless_after_email(driver, email: str, timeout: int = 18)
                 result = _click_passwordless_signup_if_present(driver)
                 if result.get("ok"):
                     clicked = True
-                    logger.info("[Codex][Browser] 已点击一次性验证码入口：email=%s detail=%s", email, result)
+                    logger.info("[Codex][Browser] Đã nhấp tùy chọn mã dùng một lần：email=%s detail=%s", email, result)
                     human_delay("form")
                     continue
         except Exception as exc:  # noqa: BLE001
-            logger.debug("[Codex][Browser] 密码页一次性验证码入口探测失败：%s", str(exc)[:140])
+            logger.debug("[Codex][Browser] Không dò được tùy chọn mã dùng một lần trên trang mật khẩu：%s", str(exc)[:140])
         time.sleep(0.5)
     if clicked:
-        logger.info("[Codex][Browser] 已点击一次性验证码入口，未立即检测到 OTP 页，继续后续 OTP 轮询")
+        logger.info("[Codex][Browser] Đã nhấp tùy chọn mã dùng một lần，chưa thấy trang nhập OTP ngay，tiếp tục thăm dò OTP ở bước sau")
 
 
 def _wait_for_otp_input(driver, timeout: int = 30) -> None:
@@ -254,7 +262,7 @@ def _wait_for_otp_input(driver, timeout: int = 30) -> None:
             passwordless_retries += 1
             result = _click_passwordless_signup_if_present(driver)
             if result.get("ok"):
-                logger.info("[Codex][Browser] 仍停留登录密码页，补点一次性验证码入口：%s", result.get("reason"))
+                logger.info("[Codex][Browser] Vẫn ở trang mật khẩu đăng nhập，nhấp lại tùy chọn mã dùng một lần：%s", result.get("reason"))
                 human_delay("form")
             time.sleep(6)
             continue
@@ -328,7 +336,7 @@ def _fill_mfa_challenge_if_present(driver, email: str, timeout: int = 15) -> boo
             _human_type_text(driver, result.get("input"), code, clear=True)
             human_delay("otp_input")
             _human_click(driver, result.get("button"), label="codex_mfa_submit")
-            logger.info("[Codex][Browser] 已填写并提交 MFA 验证码：%s", email)
+            logger.info("[Codex][Browser] Đã nhập và gửi mã MFA để xác minh：%s", email)
             wait_end = time.time() + 12
             while time.time() < wait_end:
                 if not _is_mfa_challenge_page(driver):
@@ -336,7 +344,7 @@ def _fill_mfa_challenge_if_present(driver, email: str, timeout: int = 15) -> boo
                 time.sleep(0.4)
             return True
         except Exception as exc:  # noqa: BLE001
-            logger.debug("[Codex][Browser] MFA challenge 处理失败：%s", str(exc)[:160])
+            logger.debug("[Codex][Browser] MFA challenge xử lý không thành công：%s", str(exc)[:160])
             time.sleep(0.5)
     return False
 
@@ -346,125 +354,212 @@ def _fill_login_password_if_present(driver, email: str, timeout: int = 18) -> st
     password = _account_password_for_email(email)
     if not password:
         return None
+    from selenium.common.exceptions import WebDriverException
+
     end = time.time() + timeout
     while time.time() < end:
-        if _is_email_verification_page(driver):
-            return "email_otp"
-        if not _is_login_password_page(driver):
+        if _is_mfa_challenge_page(driver):
+            return None
+        chosen = False
+        if is_login_code_entry(driver):
+            if classify_login_state(driver) in {"accepted", "account_chooser", "totp", "totp_invalid"}:
+                return None
+            if not choose_login_password(driver):
+                return "email_otp"
+            chosen = True
+        elif not _is_login_password_page(driver):
             time.sleep(0.4)
             continue
+        trusted_url = str(driver.current_url or "")
+        if not is_trusted_login_url(trusted_url):
+            raise LoginPasswordChoiceError("Codex password form is not on a trusted login page")
         result = driver.execute_script(r"""
+        const first = arguments[0];
+        const expectedUrl = typeof first === 'string' ? first : arguments[1];
+        const expectedForm = typeof first === 'string' ? null : first;
+        const trusted = (location.origin === 'https://auth.openai.com'
+          && !/^\/(create-account|signup|u\/signup|reset-password)(\/|$)/.test(location.pathname))
+          || (location.origin === 'https://chatgpt.com' && /^\/auth\/login\/?$/.test(location.pathname));
+        if (!trusted || location.href !== expectedUrl) return {ok:false};
         const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
           && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none'
-          && !el.disabled && !el.readOnly;
-        const input = [...document.querySelectorAll('input[type="password"],input[name*="password" i],input[autocomplete="current-password"]')]
-          .find(visible);
-        if (!input) return {ok:false, reason:'missing_password_input'};
-        const form = input.closest('form');
-        const scope = form || document;
-        const buttons = [...scope.querySelectorAll('button,input[type="submit"]')]
-          .filter(el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length) && !el.disabled && String(el.getAttribute('aria-disabled') || '').toLowerCase() !== 'true')
-          .map((el, idx) => {
-            const r = el.getBoundingClientRect();
-            const ir = input.getBoundingClientRect();
-            return {el, idx, below: r.top >= ir.bottom - 10, dist: Math.max(0, r.top - ir.bottom) + Math.abs((r.left+r.right-ir.left-ir.right)/2)/10};
-          })
-          .filter(x => x.below)
-          .sort((a,b) => a.dist - b.dist || a.idx - b.idx);
-        if (!buttons.length) return {ok:false, reason:'missing_submit'};
-        buttons[0].el.scrollIntoView({block:'center'});
-        return {ok:true, reason:'password_targets', input, button: buttons[0].el};
-        """) or {}
+          && !el.matches(':disabled') && !el.readOnly && !el.closest('[inert], [aria-disabled="true" i]');
+        const selector = 'input[autocomplete="current-password"],input[type="password"]:not([autocomplete="new-password"]):not([autocomplete="one-time-code"])';
+        const inputs = [...document.querySelectorAll(selector)].filter(el => visible(el)
+          && el.form && (!expectedForm || el.form === expectedForm));
+        if (inputs.length !== 1) return {ok:false};
+        const input = inputs[0];
+        const form = input.form;
+        if (expectedForm && form !== expectedForm) return {ok:false};
+        const buttons = [...form.querySelectorAll('button[type="submit"],button:not([type]),input[type="submit"]')]
+          .filter(el => el.form === form && el.type === 'submit' && visible(el)
+            && !el.matches(':disabled') && String(el.getAttribute('aria-disabled') || '').toLowerCase() !== 'true');
+        if (buttons.length !== 1) return {ok:true, input, form, button:null};
+        buttons[0].scrollIntoView({block:'center'});
+        return {ok:true, input, form, button:buttons[0]};
+        """, trusted_url) or {}
         if not result.get("ok"):
-            logger.info("[Codex][Browser] 登录密码页未找到输入/提交按钮：%s", result)
+            if chosen:
+                raise LoginPasswordChoiceError("Codex password form is unavailable after changing login method")
             time.sleep(0.5)
             continue
-        _human_type_text(driver, result.get("input"), password, clear=True)
-        human_delay("form", minimum=2.0, maximum=3.6)
-        _human_click(driver, result.get("button"), label="codex_password_submit")
-        logger.info("[Codex][Browser] 已填写并提交登录密码：%s", email)
+        field, form = result.get("input"), result.get("form")
+        if field is None or form is None:
+            if chosen:
+                raise LoginPasswordChoiceError("Codex password form is unavailable after changing login method")
+            time.sleep(0.5)
+            continue
+        try:
+            if str(driver.current_url or "") != trusted_url or not is_trusted_login_url(trusted_url):
+                raise LoginPasswordChoiceError("Codex password form left its trusted login page")
+            _human_type_text(driver, field, password, clear=True)
+            human_delay("form", minimum=2.0, maximum=3.6)
+        except LoginPasswordChoiceError:
+            raise
+        except (RuntimeError, WebDriverException):
+            raise RuntimeError("Codex password submission failed") from None
+
+        submit_deadline = time.monotonic() + min(max(0.0, float(timeout)), 8.0)
+        button = None
+        while time.monotonic() < submit_deadline:
+            if str(driver.current_url or "") != trusted_url or not is_trusted_login_url(trusted_url):
+                raise LoginPasswordChoiceError("Codex password form left its trusted login page")
+            try:
+                refreshed = driver.execute_script(r"""
+                const form = arguments[0];
+                const expectedUrl = arguments[1];
+                const trusted = (location.origin === 'https://auth.openai.com'
+                  && !/^\/(create-account|signup|u\/signup|reset-password)(\/|$)/.test(location.pathname))
+                  || (location.origin === 'https://chatgpt.com' && /^\/auth\/login\/?$/.test(location.pathname));
+                if (!trusted || location.href !== expectedUrl || !form || !form.isConnected) return {ok:false};
+                const visible = el => !!el && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)
+                  && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).display !== 'none'
+                  && !el.matches(':disabled') && !el.readOnly && !el.closest('[inert], [aria-disabled="true" i]');
+                const input = [...document.querySelectorAll('input[autocomplete="current-password"],input[type="password"]:not([autocomplete="new-password"]):not([autocomplete="one-time-code"])')]
+                  .find(el => visible(el) && el.form === form);
+                const buttons = [...form.querySelectorAll('button[type="submit"],button:not([type]),input[type="submit"]')]
+                  .filter(el => el.form === form && el.type === 'submit' && visible(el)
+                    && !el.matches(':disabled') && String(el.getAttribute('aria-disabled') || '').toLowerCase() !== 'true');
+                if (!input || buttons.length !== 1) return {ok:false};
+                buttons[0].scrollIntoView({block:'center'});
+                return {ok:true, input, button:buttons[0]};
+                """, form, trusted_url) or {}
+                if (
+                    refreshed.get("ok")
+                    and refreshed.get("input") is not None
+                    and refreshed.get("button") is not None
+                ):
+                    button = refreshed["button"]
+                    break
+            except Exception as exc:  # noqa: BLE001 - form errors can expose sensitive field state.
+                logger.debug("[Codex][Browser] Không dò lại được biểu mẫu mật khẩu：%s", type(exc).__name__)
+            time.sleep(0.25)
+        if button is None:
+            raise LoginPasswordChoiceError("Codex password form has no enabled submit control")
+        try:
+            if str(driver.current_url or "") != trusted_url or not is_trusted_login_url(trusted_url):
+                raise LoginPasswordChoiceError("Codex password form left its trusted login page")
+            _human_click(driver, button, label="codex_password_submit")
+        except LoginPasswordChoiceError:
+            raise
+        except (RuntimeError, WebDriverException):
+            raise RuntimeError("Codex password submission failed") from None
+        logger.info("[Codex][Browser] Đã gửi mật khẩu đăng nhập")
         wait_end = time.time() + 12
         while time.time() < wait_end:
             if _is_mfa_challenge_page(driver):
-                _fill_mfa_challenge_if_present(driver, email, timeout=15)
+                if not _fill_mfa_challenge_if_present(driver, email, timeout=15):
+                    raise RuntimeError("Codex login requires an authenticator code")
                 return "next_step"
-            if _is_email_verification_page(driver):
+            if has_login_password_form(driver) or _is_login_password_page(driver):
+                time.sleep(0.5)
+                continue
+            if is_login_code_entry(driver):
                 return "email_otp"
-            if not _is_login_password_page(driver):
+            if not chosen or classify_login_state(driver) == "accepted":
+                return "next_step"
+            # Liveness returns to the ChatGPT home page before reading the session.
+            if str(driver.current_url or "").split("?", 1)[0] == "https://chatgpt.com/":
                 return "next_step"
             time.sleep(0.5)
-        return "next_step"
+        raise RuntimeError("Codex login did not advance after password submission")
     return None
+
+
+def _prepare_legacy_login(driver, email: str, timeout: int) -> bool:
+    """Handle initial sign-in and return whether the on-page email code is needed."""
+    current_url = str(getattr(driver, "current_url", "") or "")
+    callback_url = _extract_callback_url_from_page(driver)
+    if callback_url and _is_callback_url(callback_url):
+        return False
+    if not is_trusted_login_url(current_url):
+        raise RuntimeError("Codex login is not on a trusted page")
+    state = classify_login_state(driver)
+    if state.startswith("deactivated:"):
+        error_code = state.split(":", 1)[1]
+        raise AccountUnusableError(account_unusable_error_message(error_code), error_code=error_code)
+    if state in {"accepted", "account_chooser"}:
+        return False
+    if state == "untrusted":
+        raise RuntimeError("Codex login is not on a trusted page")
+    if not (is_login_code_entry(driver) or _is_login_password_page(driver) or _is_mfa_challenge_page(driver)):
+        try:
+            _type_email_address(driver, email, timeout=12)
+        except RuntimeError:
+            if classify_login_state(driver) in {"accepted", "account_chooser"}:
+                return False
+            if not is_login_code_entry(driver):
+                raise RuntimeError("Codex login email input not found") from None
+        else:
+            human_delay("form")
+            _submit_email_step(driver)
+            logger.info("[Codex][Browser] Đã gửi địa chỉ email")
+
+    pw_result = _fill_login_password_if_present(driver, email, timeout=timeout)
+    if pw_result == "next_step":
+        return False
+    if _is_mfa_challenge_page(driver) or classify_login_state(driver) in {"totp", "totp_invalid"}:
+        if not _fill_mfa_challenge_if_present(driver, email, timeout=15):
+            raise RuntimeError("Codex login requires an authenticator code")
+        return False
+    if pw_result != "email_otp" and not is_login_code_entry(driver):
+        _maybe_click_passwordless_after_email(driver, email, timeout=timeout)
+    if classify_login_state(driver) in {"accepted", "account_chooser"}:
+        return False
+    if not is_login_code_entry(driver):
+        raise RuntimeError("Codex login email code page not found")
+    return True
 
 
 def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None:
     otp_after_ts = time.time()
-    logger.info("[Codex][Browser] 打开授权地址")
-    logger.info("[Codex][Browser] 已生成授权地址")
+    logger.info("[Codex][Browser] Mở URL cấp quyền")
     driver.get(auth_url)
     human_delay("navigate")
-    logger.info("[Codex][Browser] 授权页加载完成，检查是否需要邮箱登录")
     _maybe_accept(driver)
-
-    # 可能已经处于账号选择/授权页；如果有邮箱输入框则完整登录。
-    # 非日本出口时按钮文案/顺序会变，不能按可见文字点“继续”，否则可能误点 Google。
-    try:
-        _type_email_address(driver, email, timeout=12)
-        logger.info("[Codex][Browser] 已填写邮箱：%s", email)
-        human_delay("form")
-        _submit_email_step(driver)
-        logger.info("[Codex][Browser] 已提交邮箱，等待邮箱 OTP 页面")
-        pw_result = _fill_login_password_if_present(driver, email, timeout=18)
-        if pw_result == "next_step":
-            if _is_mfa_challenge_page(driver):
-                _fill_mfa_challenge_if_present(driver, email, timeout=15)
-            logger.info("[Codex][Browser] 账号已用密码完成登录，直接进入后续步骤")
-            return
-        if pw_result == "email_otp":
-            logger.info("[Codex][Browser] 密码登录后仍进入邮箱 OTP 页面")
-        else:
-            _maybe_click_passwordless_after_email(driver, email, timeout=18)
-    except Exception as exc:  # noqa: BLE001
-        logger.info("[Codex][Browser] 未检测到邮箱输入框，可能已登录或进入下一步：%s", str(exc)[:120])
+    if not _prepare_legacy_login(driver, email, timeout=18):
         return
-
-    # 提交邮箱后不再执行任何全局“继续/授权/分支”兜底点击；后续只等待验证码页。
-    # 避免页面已进入 OAuth consent 时误点授权按钮。
+    if otp_provider is None:
+        raise RuntimeError("Codex login requires an email OTP provider")
 
     used_codes: set[str] = set()
     max_otp_attempts = 3
 
-    def _restart_email_otp_flow(reason: str) -> None:
-        """Codex Auth 上直接点 resend 可能触发服务端 500；这里改为重新打开授权地址并提交邮箱。"""
+    def _restart_email_otp_flow(reason: str) -> bool:
+        """Reopen the existing authorization flow rather than clicking resend."""
         nonlocal otp_after_ts
-        logger.info("[Codex][Browser] 重新触发邮箱 OTP：%s", reason)
+        logger.info("[Codex][Browser] Yêu cầu gửi lại mã email OTP：%s", reason)
         otp_after_ts = time.time()
         driver.get(auth_url)
         human_delay("navigate")
         _maybe_accept(driver)
-        try:
-            _type_email_address(driver, email, timeout=12)
-            human_delay("form")
-            _submit_email_step(driver)
-            logger.info("[Codex][Browser] 已重新提交邮箱触发 OTP")
-            pw_result = _fill_login_password_if_present(driver, email, timeout=12)
-            if pw_result == "next_step":
-                if _is_mfa_challenge_page(driver):
-                    _fill_mfa_challenge_if_present(driver, email, timeout=15)
-                logger.info("[Codex][Browser] 重新提交邮箱后已用密码完成登录，进入后续步骤")
-                return
-            if pw_result != "email_otp":
-                _maybe_click_passwordless_after_email(driver, email, timeout=12)
-        except Exception as exc:  # noqa: BLE001
-            # 如果重进授权地址后已经停在验证码/下一步页面，就不要再强行提交。
-            if not _is_email_verification_page(driver):
-                logger.warning("[Codex][Browser] 重新提交邮箱失败，继续按当前页面轮询：%s", str(exc)[:180])
-            else:
-                logger.info("[Codex][Browser] 重开授权后已在邮箱 OTP 页面")
-        human_delay("api")
+        needs_email_otp = _prepare_legacy_login(driver, email, timeout=12)
+        if needs_email_otp:
+            human_delay("api")
+        return needs_email_otp
 
     for otp_attempt in range(1, max_otp_attempts + 1):
-        logger.info("[Codex][Browser] 等待邮箱 OTP：%s（第 %s/%s 次）", email, otp_attempt, max_otp_attempts)
+        logger.info("[Codex][Browser] Đang chờ email chứa mã OTP：%s（lần thử %s/%s hiện tại）", email, otp_attempt, max_otp_attempts)
         try:
             code = _wait_for_fresh_email_otp(
                 otp_provider,
@@ -477,20 +572,21 @@ def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None
             if otp_attempt >= max_otp_attempts:
                 raise
             logger.warning(
-                "[Codex][Browser] 一直未收到邮箱 OTP，点击“重新发送电子邮件”后继续等待（下一轮 %s/%s）：%s: %s",
+                "[Codex][Browser] Vẫn chưa nhận được email chứa mã OTP，nhấp “Gửi lại email” rồi tiếp tục chờ（lượt tiếp theo %s/%s）：%s: %s",
                 otp_attempt + 1,
                 max_otp_attempts,
                 type(exc).__name__,
                 str(exc)[:180],
             )
-            _restart_email_otp_flow("等待验证码超时，避免点击 resend 导致 500")
+            if not _restart_email_otp_flow("等待验证码超时，避免点击 resend 导致 500"):
+                return
             continue
         used_codes.add(str(code))
-        logger.info("[Codex][Browser] 邮箱 OTP 已收到")
+        logger.info("[Codex][Browser] Đã nhận mã OTP qua email")
         _wait_for_otp_input(driver, timeout=30)
         _clear_otp_inputs(driver)
         _type_otp(driver, code)
-        logger.info("[Codex][Browser] 已填写邮箱 OTP")
+        logger.info("[Codex][Browser] Đã nhập mã xác minh email OTP")
         human_delay("otp_input")
         _install_email_otp_validate_hook(driver)
         clicked = _click_if_present(driver, [
@@ -501,12 +597,12 @@ def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None
             "//button[contains(., '验证')]",
         ], timeout=8)
         if clicked:
-            logger.info("[Codex][Browser] 已提交邮箱 OTP，等待后续授权/手机号页面")
+            logger.info("[Codex][Browser] Đã gửi mã email OTP，đang chờ trang cấp quyền/trang số điện thoại")
         else:
-            logger.info("[Codex][Browser] 未找到显式提交按钮，继续等待页面状态")
+            logger.info("[Codex][Browser] Không tìm thấy nút gửi riêng，tiếp tục chờ trạng thái trang")
 
         outcome = _wait_after_email_otp_submit(driver, timeout=45)
-        logger.info("[Codex][Browser] 邮箱 OTP 提交后状态：%s", outcome)
+        logger.info("[Codex][Browser] Trạng thái sau khi gửi mã OTP qua email：%s", outcome)
         if _is_mfa_challenge_page(driver):
             _fill_mfa_challenge_if_present(driver, email, timeout=15)
             return
@@ -520,11 +616,12 @@ def _fill_email_and_otp(driver, email: str, otp_provider, auth_url: str) -> None
             raise RuntimeError("Codex 邮箱验证码连续错误/过期，已达到最大重试次数")
 
         logger.warning(
-            "[Codex][Browser] 邮箱验证码错误/过期或页面未跳转，准备重新发送并重新获取最新验证码（%s/%s）",
+            "[Codex][Browser] Mã xác minh email sai/hết hạn hoặc trang chưa chuyển hướng，chuẩn bị gửi lại và lấy mã mới nhất（%s/%s）",
             otp_attempt + 1,
             max_otp_attempts,
         )
-        _restart_email_otp_flow("验证码错误/过期或页面未跳转，避免点击 resend 导致 500")
+        if not _restart_email_otp_flow("验证码错误/过期或页面未跳转，避免点击 resend 导致 500"):
+            return
 
 
 
@@ -546,7 +643,7 @@ def _wait_for_fresh_email_otp(otp_provider, email: str, after_ts: float, used_co
         if remaining <= 0:
             raise RuntimeError("Timed out waiting for a fresh email verification code")
         logger.warning(
-            "[Codex][Browser] 邮箱取码接口仍返回已使用验证码，继续等待最新验证码（剩余 %ss）",
+            "[Codex][Browser] API lấy mã email vẫn trả về mã đã dùng，tiếp tục chờ mã mới nhất（còn lại %ss）",
             remaining,
         )
         time.sleep(min(5, max(1, remaining)))
@@ -611,7 +708,7 @@ def _install_email_otp_validate_hook(driver) -> None:
     try:
         driver.execute_script(script)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("[Codex][Browser] 注入 email-otp/validate 响应 hook 失败：%s", exc)
+        logger.debug("[Codex][Browser] Lỗi khi gắn vào email-otp/validate trình xử lý phản hồi dạng hook đã định：%s", exc)
 
 
 def _read_email_otp_validate_dead_code(driver) -> str:
@@ -679,7 +776,7 @@ def _select_sms_channel_or_raise(driver) -> None:
     return true;
     """)
     if selected:
-        logger.info("[Codex][Browser] 已选择 SMS 短信通道")
+        logger.info("[Codex][Browser] Đã chọn kênh tin nhắn SMS thành công")
 
 
 def _is_phone_code_state(state: dict) -> bool:
@@ -767,7 +864,7 @@ def _history_back_to_add_phone_input(driver, *, reason: str = ""):
         return None
     try:
         logger.info(
-            "[Codex][Browser] 当前仍在 phone-verification，优先通过 history back 返回 add-phone：reason=%s",
+            "[Codex][Browser] Vẫn đang ở phone-verification，ưu tiên dùng history back để quay về add-phone：reason=%s",
             reason or "retry",
         )
         driver.back()
@@ -775,7 +872,7 @@ def _history_back_to_add_phone_input(driver, *, reason: str = ""):
         return _find_any(driver, _PHONE_INPUT_SELECTORS, timeout=8)
     except Exception as exc:  # noqa: BLE001
         logger.info(
-            "[Codex][Browser] history back 未返回手机号输入页，继续尝试刷新/重新打开：%s",
+            "[Codex][Browser] history back không quay về trang nhập số điện thoại，tiếp tục thử tải lại/mở lại：%s",
             str(exc)[:180],
         )
         return None
@@ -795,7 +892,7 @@ def _ensure_add_phone_input(driver, *, reason: str = ""):
     if history_input is not None:
         return history_input
     if "email-verification" in current.lower():
-        logger.info("[Codex][Browser] 当前仍在 email-verification，先等待授权流程自动跳转，避免 invalid_auth_step")
+        logger.info("[Codex][Browser] Vẫn đang ở email-verification，chờ luồng cấp quyền tự chuyển hướng，để tránh invalid_auth_step")
         _wait_after_email_otp_submit(driver, timeout=45)
         if _has_strict_add_phone_form(driver):
             return _find_any(driver, _PHONE_INPUT_SELECTORS, timeout=2)
@@ -803,7 +900,7 @@ def _ensure_add_phone_input(driver, *, reason: str = ""):
 
     target = _auth_origin(driver).rstrip("/") + "/add-phone"
     logger.info(
-        "[Codex][Browser] 当前不在手机号输入页，准备重新打开 add-phone 后换号：reason=%s url=%s target=%s",
+        "[Codex][Browser] Hiện không ở trang nhập số điện thoại，chuẩn bị mở lại add-phone rồi đổi số：reason=%s url=%s target=%s",
         reason or "retry", current, target,
     )
     try:
@@ -812,7 +909,7 @@ def _ensure_add_phone_input(driver, *, reason: str = ""):
         return _find_any(driver, _PHONE_INPUT_SELECTORS, timeout=10)
     except Exception as first_exc:  # noqa: BLE001
         # 某些流程不允许直接打开 /add-phone，尝试浏览器返回到上一页。
-        logger.info("[Codex][Browser] 直接打开 add-phone 未拿到输入框，尝试 history back：%s", str(first_exc)[:160])
+        logger.info("[Codex][Browser] Mở trực tiếp add-phone không thấy ô nhập，thử history back：%s", str(first_exc)[:160])
         try:
             driver.back()
             human_delay("navigate")
@@ -967,7 +1064,7 @@ def _blur_active_input_and_wait(driver, *, label: str = "输入完成") -> None:
     except Exception:  # noqa: BLE001, S110
         pass
     seconds = random.uniform(1.8, 3.2)
-    logger.info("[Codex][Browser] %s，已移开焦点，等待页面处理 %.1f 秒", label, seconds)
+    logger.info("[Codex][Browser] %s，đã bỏ tiêu điểm，chờ trang xử lý trong %.1f giây", label, seconds)
     time.sleep(seconds)
 
 
@@ -1013,14 +1110,14 @@ def _verify_add_phone_value_before_submit(driver, expected_e164: str) -> dict:
 def _wait_page_settle_after_submit() -> None:
     """点击提交后先等待页面处理，再检查发送状态。"""
     seconds = random.uniform(2.0, 4.0)
-    logger.info("[Codex][Browser] 已点击提交，等待页面发送/跳转处理 %.1f 秒后检查状态", seconds)
+    logger.info("[Codex][Browser] Đã nhấp nút gửi，chờ trang gửi/chuyển hướng trong %.1f giây rồi kiểm tra trạng thái", seconds)
     time.sleep(seconds)
 
 
 def _refresh_add_phone_for_retry(driver, *, reason: str = "") -> None:
     """发送失败/换号前刷新手机号页，避免旧错误状态和旧号码残留。"""
     try:
-        logger.info("[Codex][Browser] 发送失败/准备换号，刷新手机号页面：%s", reason or "retry")
+        logger.info("[Codex][Browser] Gửi không thành công/chuẩn bị đổi số，tải lại trang số điện thoại：%s", reason or "retry")
         if _history_back_to_add_phone_input(driver, reason=reason) is not None:
             return
         driver.refresh()
@@ -1032,7 +1129,7 @@ def _refresh_add_phone_for_retry(driver, *, reason: str = "") -> None:
             pass
         # 如果刷新后仍不在输入页，强制回 add-phone。
         target = _auth_origin(driver).rstrip("/") + "/add-phone"
-        logger.info("[Codex][Browser] 刷新后未找到手机号输入框，重新打开：%s", target)
+        logger.info("[Codex][Browser] Không thấy ô nhập số điện thoại sau khi tải lại，mở lại trang：%s", target)
         driver.get(target)
         human_delay("navigate")
         _find_any(driver, _PHONE_INPUT_SELECTORS, timeout=8)
@@ -1047,7 +1144,7 @@ def _refresh_add_phone_for_retry(driver, *, reason: str = "") -> None:
                 "phone_auth_state_reset_required: 手机号重试导航失败，浏览器已进入错误页；"
                 "必须重新开启完整 OAuth 授权"
             ) from exc
-        logger.info("[Codex][Browser] 刷新手机号页失败，下一轮会再次尝试回到 add-phone：%s", str(exc)[:180])
+        logger.info("[Codex][Browser] Không tải lại được trang số điện thoại，lượt sau sẽ thử quay về add-phone：%s", str(exc)[:180])
 
 
 def _click_add_phone_continue_button(driver, *, timeout: int = 10) -> dict:
@@ -1160,7 +1257,7 @@ def _wait_after_phone_send(driver, timeout: int = 12) -> str:
             # Cloak/React-Aria 场景下 btn.click 可能只聚焦没触发表单提交；补一次 requestSubmit。
             if not force_submitted and time.time() > end - timeout + 3:
                 info = _force_submit_add_phone_form(driver)
-                logger.info("[Codex][Browser] add-phone 点击后仍停留本页，补执行 form.requestSubmit：%s", info)
+                logger.info("[Codex][Browser] add-phone vẫn hiện sau khi nhấp，thử gọi thêm form.requestSubmit：%s", info)
                 force_submitted = True
                 time.sleep(2)
     if _is_phone_code_state(last) or _is_phone_code_page(driver):
@@ -1261,7 +1358,7 @@ def _sleep_before_phone_retry(attempt: int, max_retries: int, *, prefix: str = "
     if attempt >= max_retries:
         return
     seconds = random.uniform(3.0, 8.0)
-    logger.info("%s 换号前随机等待 %.1f 秒", prefix, seconds)
+    logger.info("%s Chờ ngẫu nhiên trước khi đổi số %.1f giây", prefix, seconds)
     time.sleep(seconds)
 
 
@@ -1282,19 +1379,19 @@ def _do_phone_verification_if_present(driver) -> None:
             if not (_has_strict_add_phone_form(driver) or _is_phone_code_page(driver)):
                 raise RuntimeError("not_phone_flow")
         except Exception:  # noqa: BLE001
-            logger.info("[Codex][Browser] 未检测到手机号验证页，跳过手机步骤")
+            logger.info("[Codex][Browser] Không thấy trang xác minh số điện thoại，bỏ qua bước xác minh")
             return
 
         last_err = None
         for attempt in range(1, max_retries + 1):
             activation_id = None
             try:
-                logger.info("[Codex][Browser] 准备手机号输入页，重新设置新手机号")
+                logger.info("[Codex][Browser] Chuẩn bị trang nhập số điện thoại，nhập số mới")
                 _ensure_add_phone_input(driver, reason=f"attempt-{attempt}")
                 if provider == "viotp":
                     country_info = select_vietnam_country(driver)
                     logger.info(
-                        "[Codex][Browser] 已选择手机国家：%s",
+                        "[Codex][Browser] Đã chọn quốc gia cho số điện thoại：%s",
                         country_info.get("country") or "Vietnam +84",
                     )
                 if provider == "viotp":
@@ -1311,48 +1408,48 @@ def _do_phone_verification_if_present(driver) -> None:
                 if provider == "hero":
                     country_info = select_phone_country(driver, f"+{phone}")
                     logger.info(
-                        "[Codex][Browser] 已按号码选择手机国家：%s",
+                        "[Codex][Browser] Đã chọn quốc gia theo số điện thoại：%s",
                         country_info.get("country") or country_info.get("dialCode") or "-",
                     )
                 logger.info(
-                    "[Codex][Browser] 手机验证尝试 %s/%s，provider=%s",
+                    "[Codex][Browser] Lần xác minh số điện thoại %s/%s，provider=%s",
                     attempt,
                     max_retries,
                     provider,
                 )
                 phone_fill = _set_phone_value(driver, f"+{phone}", timeout=10)
                 logger.info(
-                    "[Codex][Browser] 已重新设置手机号，country=%s changed=%s",
+                    "[Codex][Browser] Đã nhập lại số điện thoại，country=%s changed=%s",
                     phone_fill.get("dialCode") or "-",
                     bool(phone_fill.get("selectedChanged")),
                 )
                 _blur_active_input_and_wait(driver, label="手机号输入完成")
                 _verify_add_phone_value_before_submit(driver, str(phone_fill.get("e164") or f"+{phone}"))
-                logger.info("[Codex][Browser] 手机号提交前校验通过")
-                logger.info("[Codex][Browser] 检查并选择 SMS 短信通道")
+                logger.info("[Codex][Browser] Số điện thoại hợp lệ trước khi gửi")
+                logger.info("[Codex][Browser] Kiểm tra và chọn kênh tin nhắn SMS để nhận mã")
 
                 _select_sms_channel_or_raise(driver)
                 _blur_active_input_and_wait(driver, label="短信通道确认完成")
                 submit_info = _click_add_phone_continue_button(driver, timeout=10)
-                logger.info("[Codex][Browser] 已点击手机号 Continue/続行 按钮：%s，等待进入短信验证码页", submit_info)
+                logger.info("[Codex][Browser] Đã nhấp nút Continue/Tiếp tục trên trang số điện thoại：%s，đang chờ trang nhập mã SMS", submit_info)
                 _wait_page_settle_after_submit()
 
                 # 等待页面进入 phone-verification；若号码无效/无法发送/WhatsApp 通道，立即换号。
                 _wait_after_phone_send(driver, timeout=15)
-                logger.info("[Codex][Browser] 已进入手机验证码页")
+                logger.info("[Codex][Browser] Đã vào trang nhập mã xác minh điện thoại")
 
                 sms_provider.set_status(activation_id, 1, http=http)
-                logger.info("[Codex][Browser] 短信已发送，开始轮询验证码")
+                logger.info("[Codex][Browser] Đã gửi SMS，bắt đầu dò mã xác minh")
                 sms_code = sms_provider.wait_for_sms_code(activation_id, http)
-                logger.info("[Codex][Browser] 手机 OTP 已收到")
+                logger.info("[Codex][Browser] Đã nhận mã OTP qua SMS")
                 _type_otp(driver, sms_code)
-                logger.info("[Codex][Browser] 已填写手机 OTP")
+                logger.info("[Codex][Browser] Đã nhập mã SMS OTP")
                 human_delay("otp_input")
                 if not _click_if_present(driver, ["button[type='submit']", "input[type='submit']"], timeout=10):
                     raise RuntimeError(f"verify_submit_missing: phone verification submit not found state={_phone_page_state(driver)}")
-                logger.info("[Codex][Browser] 已提交手机 OTP，等待验证结果")
+                logger.info("[Codex][Browser] Đã gửi mã SMS OTP，đang chờ kết quả xác minh")
                 otp_outcome = _wait_after_phone_otp_submit(driver, timeout=25)
-                logger.info("[Codex][Browser] 手机 OTP 提交后状态：%s", otp_outcome)
+                logger.info("[Codex][Browser] Trạng thái sau khi gửi mã OTP qua SMS：%s", otp_outcome)
                 if otp_outcome not in {"callback", "left_phone_flow"}:
                     raise RuntimeError(
                         f"phone_otp_not_accepted: OTP 提交后状态未确认成功：{otp_outcome}"
@@ -1362,7 +1459,7 @@ def _do_phone_verification_if_present(driver) -> None:
             except Exception as exc:
                 last_err = exc
                 err_text = str(exc) or ""
-                logger.warning("[Codex][Browser] 手机验证尝试失败，换号：%s", err_text[:240])
+                logger.warning("[Codex][Browser] Xác minh số điện thoại không thành công，đổi số：%s", err_text[:240])
                 if activation_id:
                     try:
                         sms_provider.cancel(
@@ -1390,14 +1487,14 @@ def _do_phone_verification_if_present(driver) -> None:
                 # 如果仍在 phone-verification，则下一轮必须回 add-phone 重新填新号码再提交。
                 try:
                     if _is_phone_code_page(driver):
-                        logger.info("[Codex][Browser] 当前仍在手机验证码页，下一轮将返回 add-phone 重新设置新号码")
+                        logger.info("[Codex][Browser] Vẫn ở trang nhập mã xác minh điện thoại，lượt sau sẽ quay về add-phone để nhập số mới")
                     else:
                         _find_any(driver, _PHONE_INPUT_SELECTORS, timeout=2)
                 except Exception:  # noqa: BLE001
                     if _is_add_phone_page(driver) or _is_phone_code_page(driver):
-                        logger.info("[Codex][Browser] 仍处于手机号流程，继续换号重试")
+                        logger.info("[Codex][Browser] Vẫn ở bước xác minh số điện thoại，tiếp tục thử lại với số khác")
                     else:
-                        logger.info("[Codex][Browser] 手机输入页已消失，继续后续流程")
+                        logger.info("[Codex][Browser] Trang nhập số điện thoại đã đóng，tiếp tục các bước sau")
                         return
                 if attempt < max_retries:
                     _refresh_add_phone_for_retry(driver, reason=str(exc)[:120])
@@ -1445,36 +1542,36 @@ def clear_roxy_browser_auth_state(driver) -> None:
         "https://openai.com",
         "https://platform.openai.com",
     ]
-    logger.info("[Codex][Browser] 复用注册窗口：开始清理 Cookie / localStorage / sessionStorage / cache")
+    logger.info("[Codex][Browser] Dùng lại cửa sổ đăng ký：bắt đầu xóa Cookie / localStorage / sessionStorage / cache")
     try:
         driver.execute_cdp_cmd("Network.enable", {})
     except Exception:  # noqa: BLE001, S110
         pass
     try:
         driver.execute_cdp_cmd("Network.clearBrowserCookies", {})
-        logger.info("[Codex][Browser] 已清理浏览器 Cookie")
+        logger.info("[Codex][Browser] Đã xóa dữ liệu trình duyệt loại Cookie")
     except Exception as exc:  # noqa: BLE001
-        logger.info("[Codex][Browser] 清理 Cookie 失败，继续尝试其它缓存：%s", str(exc)[:160])
+        logger.info("[Codex][Browser] Xóa Cookie không thành công，thử xóa các bộ nhớ đệm khác：%s", str(exc)[:160])
     try:
         driver.execute_cdp_cmd("Network.clearBrowserCache", {})
-        logger.info("[Codex][Browser] 已清理浏览器 Cache")
+        logger.info("[Codex][Browser] Đã xóa bộ nhớ đệm của trình duyệt loại Cache")
     except Exception as exc:  # noqa: BLE001
-        logger.info("[Codex][Browser] 清理 Cache 失败，继续：%s", str(exc)[:160])
+        logger.info("[Codex][Browser] Xóa Cache không thành công，tiếp tục：%s", str(exc)[:160])
     for origin in origins:
         try:
             driver.execute_cdp_cmd("Storage.clearDataForOrigin", {
                 "origin": origin,
                 "storageTypes": "all",
             })
-            logger.info("[Codex][Browser] 已清理站点数据：%s", origin)
+            logger.info("[Codex][Browser] Đã xóa dữ liệu trang web：%s", origin)
         except Exception as exc:  # noqa: BLE001
-            logger.debug("[Codex][Browser] 清理站点数据失败 %s: %s", origin, exc)
+            logger.debug("[Codex][Browser] Không xóa được dữ liệu trang web %s: %s", origin, exc)
     try:
         driver.get("about:blank")
     except Exception:  # noqa: BLE001, S110
         pass
     time.sleep(1.0)
-    logger.info("[Codex][Browser] 注册窗口登录态清理完成，准备开始 Codex 授权")
+    logger.info("[Codex][Browser] Đã xóa trạng thái đăng nhập trong cửa sổ đăng ký，chuẩn bị cấp quyền cho Codex ngay sau đó")
 
 def _run_roxy_codex_oauth_once(
     email: str,
@@ -1525,17 +1622,17 @@ def _run_roxy_codex_oauth_once(
             cpa_auth = proto._request_cpa_authorize_url()
             state = cpa_auth["state"]
             auth_url = cpa_auth["auth_url"]
-            logger.info("[Codex][Browser] 当前使用 CPA 授权地址")
+            logger.info("[Codex][Browser] Đang dùng CPA làm nguồn URL cấp quyền")
         elif auth_source == "sub2":
             sub2_auth = proto._request_sub2_authorize_url()
             state = sub2_auth["state"]
             auth_url = sub2_auth["auth_url"]
-            logger.info("[Codex][Browser] 当前使用 sub2 授权地址")
+            logger.info("[Codex][Browser] Đang dùng sub2 làm nguồn URL cấp quyền")
         elif auth_source == "local":
             code_verifier, code_challenge = proto._generate_pkce()
             state = proto._generate_state()
             auth_url = proto._build_authorize_url(state, code_challenge, prompt="login")
-            logger.info("[Codex][Browser] 当前使用本地 PKCE 授权地址")
+            logger.info("[Codex][Browser] Đang dùng nguồn cục bộ PKCE để tạo URL cấp quyền")
         else:
             raise RuntimeError(f"[Codex][Browser] 不支持的 CODEX_AUTH_URL_SOURCE={auth_source!r}")
 
@@ -1543,7 +1640,7 @@ def _run_roxy_codex_oauth_once(
             driver = _build_driver(opened)
             _center_browser_window(driver)
         driver.set_page_load_timeout(int(_roxy_cfg.ROXY_SELENIUM_TIMEOUT))
-        logger.info("[Codex][Browser] 开始授权：%s，profile=%s，reuse_existing_profile=%s", email, opened.profile_id, reuse_existing_profile)
+        logger.info("[Codex][Browser] Bắt đầu cấp quyền：%s，profile=%s，reuse_existing_profile=%s", email, opened.profile_id, reuse_existing_profile)
         if reuse_existing_profile and clear_existing_state:
             clear_roxy_browser_auth_state(driver)
 
@@ -1557,9 +1654,9 @@ def _run_roxy_codex_oauth_once(
         else:
             _fill_email_and_otp(driver, email, otp_provider, auth_url)
         human_delay("api")
-        logger.info("[Codex][Browser] 检查是否需要手机号验证")
+        logger.info("[Codex][Browser] Kiểm tra có cần xác minh số điện thoại không")
         _do_phone_verification_if_present(driver)
-        logger.info("[Codex][Browser] 手机验证处理完成/无需处理，等待授权确认和 callback")
+        logger.info("[Codex][Browser] Đã xác minh số điện thoại/không cần xác minh，chờ xác nhận cấp quyền và callback")
         if reuse_existing_profile and not clear_existing_state:
             from core.personal_info_codex import verify_live_identity
             callback_url = _finish_consent_workspace(
@@ -1568,7 +1665,7 @@ def _run_roxy_codex_oauth_once(
         else:
             callback_url = _finish_consent_workspace(driver)
         code = proto._extract_code(callback_url, state)
-        logger.info("[Codex][Browser] 已捕获 callback code")
+        logger.info("[Codex][Browser] Đã nhận được callback code")
 
         from core.codex_callback_finalizer import finish_codex_callback
 
@@ -1593,8 +1690,8 @@ def _run_roxy_codex_oauth_once(
             message=message,
         )
     except Exception as exc:
-        logger.warning("[Codex][Browser] 失败：%s，%s: %s", email, type(exc).__name__, str(exc)[:240])
-        logger.debug("[Codex][Browser] 失败详情", exc_info=True)
+        logger.warning("[Codex][Browser] Thất bại：%s，%s: %s", email, type(exc).__name__, str(exc)[:240])
+        logger.debug("[Codex][Browser] Chi tiết lỗi", exc_info=True)
         return proto._codex_result(status="failed", email=email, message=f"{type(exc).__name__}: {str(exc)[:220]}")
     finally:
         # 注册后复用窗口时，driver/profile 生命周期由注册流程统一清理，
@@ -1681,22 +1778,22 @@ def run_roxy_codex_oauth(
         if round_no > 1:
             if reauth_reason == "phone_auth_state_reset_required":
                 logger.warning(
-                    "[Codex][Browser] 手机验证授权状态失效，重新开启第 %s/%s 轮 Codex 授权后继续换号：%s",
+                    "[Codex][Browser] Trạng thái cấp quyền xác minh số điện thoại không còn hiệu lực，bắt đầu lại lượt %s/%s cấp quyền cho Codex rồi đổi số：%s",
                     round_no, max_rounds, email,
                 )
             elif reauth_reason == "cpa_callback_timeout":
                 logger.warning(
-                    "[Codex][Browser] CPA callback 返回 Timeout waiting for OAuth callback，重新开启第 %s/%s 轮 Codex 授权：%s",
+                    "[Codex][Browser] CPA callback trả về Timeout waiting for OAuth callback，bắt đầu lại lượt %s/%s cấp quyền cho Codex từ đầu：%s",
                     round_no, max_rounds, email,
                 )
             elif fresh_profile:
                 logger.warning(
-                    "[Codex][Browser] retry 使用新建 profile 开启第 %s/%s 轮 Codex 授权：%s",
+                    "[Codex][Browser] retry dùng profile mới để bắt đầu lượt %s/%s cấp quyền cho Codex từ đầu：%s",
                     round_no, max_rounds, email,
                 )
             else:
                 logger.warning(
-                    "[Codex][Browser] 当前 browser 仍在运行，上一轮授权失败，重新开启第 %s/%s 轮 Codex 授权：%s",
+                    "[Codex][Browser] Tiến trình browser vẫn đang chạy，lượt cấp quyền trước thất bại，bắt đầu lại lượt %s/%s cấp quyền cho Codex từ đầu：%s",
                     round_no, max_rounds, email,
                 )
         result = _run_roxy_codex_oauth_once(
@@ -1728,13 +1825,13 @@ def run_roxy_codex_oauth(
             break
         if fresh_profile:
             logger.warning(
-                "[Codex][Browser] retry 将清理本轮新 profile，%.1f 秒后创建全新 profile：%s",
+                "[Codex][Browser] retry sẽ xóa bản vừa tạo của profile，%.1f giây sau sẽ tạo mới profile：%s",
                 retry_delay,
                 email,
             )
         else:
             logger.warning(
-                "[Codex][Browser] 当前 browser 仍在运行，授权失败后 %.1f 秒清理 OAuth 状态并重试：%s",
+                "[Codex][Browser] Tiến trình browser vẫn đang chạy，sau khi cấp quyền thất bại chờ %.1f giây rồi xóa trạng thái OAuth và thử lại：%s",
                 retry_delay,
                 email,
             )

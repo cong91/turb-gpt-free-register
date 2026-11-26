@@ -206,7 +206,7 @@ class _TrafficAccumulator:
             details = list(self._request_details)
         for index, item in enumerate(details, 1):
             logger.info(
-                "[%s] [资源明细] #%s %s %s status=%s upload=%sB download=%sB "
+                "[%s] [Chi tiết tài nguyên] #%s %s %s status=%s upload=%sB download=%sB "
                 "body=%sB headers=%sB failed=%s unfinished=%s cache=%s mime=%s url=%s",
                 self.label,
                 index,
@@ -285,8 +285,8 @@ class _TrafficAccumulator:
             return
         self._reported = True
         logger.info(
-            "[%s] 注册浏览器网络流量：上传 %.2f KiB，下载 %.2f KiB，合计 %.2f KiB，"
-            "HTTP请求 %s（失败 %s，未完成 %s）",
+            "[%s] Lưu lượng mạng của trình duyệt khi đăng ký： tải lên %.2f KiB， tải xuống %.2f KiB， tổng cộng %.2f KiB，"
+            "HTTP có số yêu cầu là %s（thất bại %s， chưa hoàn tất %s）",
             self.label,
             snapshot.get("upload_bytes", 0) / 1024,
             snapshot.get("download_bytes", 0) / 1024,
@@ -314,7 +314,7 @@ class PlaywrightTrafficTracker(_TrafficAccumulator):
             emitter.on(event, callback)
             self._listeners.append((emitter, event, callback))
         except Exception as exc:  # noqa: BLE001
-            logger.debug("[%s] 注册流量监听失败 event=%s：%s", self.label, event, exc)
+            logger.debug("[%s] Không thể theo dõi lưu lượng khi đăng ký event=%s：%s", self.label, event, exc)
 
     def _attach(self) -> None:
         # 监听 BrowserContext，而不是只监听当前 page，确保 popup/重定向窗口也计入。
@@ -623,7 +623,7 @@ class SeleniumTrafficTracker(_TrafficAccumulator):
             # 是否能读到 performance log 仍由对应的 ChromeDriver 决定。
             self.driver.execute_cdp_cmd("Network.enable", {})
         except Exception as exc:  # noqa: BLE001
-            logger.debug("[%s] Network.enable 失败，将尝试读取现有 performance log：%s", label, exc)
+            logger.debug("[%s] Network.enable thất bại， sẽ thử đọc dữ liệu có sẵn từ performance log：%s", label, exc)
 
     @staticmethod
     def _header_size(headers: Any, *, start_line: str = "") -> int:
@@ -827,13 +827,13 @@ class SeleniumTrafficTracker(_TrafficAccumulator):
             self._log_supported = True
         except Exception as exc:  # noqa: BLE001
             if self._log_supported is not False:
-                logger.debug("[%s] 无法读取 performance log：%s", self.label, exc)
+                logger.debug("[%s] Không thể đọc performance log：%s", self.label, exc)
             self._log_supported = False
             return 0
 
         if not isinstance(entries, (list, tuple)):
             self._log_supported = False
-            logger.debug("[%s] performance log 返回了不可迭代的值，将使用 Resource Timing", self.label)
+            logger.debug("[%s] performance log trả về giá trị không thể lặp， sẽ dùng Resource Timing", self.label)
             return 0
 
         parsed = 0
@@ -850,7 +850,7 @@ class SeleniumTrafficTracker(_TrafficAccumulator):
                 self._handle_cdp_event(method, message.get("params") or {})
                 parsed += 1
             except Exception as exc:  # noqa: BLE001
-                logger.debug("解析 Chrome performance log 事件失败：%s: %s", type(exc).__name__, exc)
+                logger.debug("Không thể phân tích Chrome performance log cho sự kiện này：%s: %s", type(exc).__name__, exc)
                 continue
         return parsed
 

@@ -16,6 +16,21 @@ class TwofaPostAuthTests(unittest.TestCase):
         self.verify_live_identity = verify_live_identity
         self.item = TwofaChangeInput("user@example.com", "password", "OLDSECRET")
         self.profile = SimpleNamespace(provider="roxy", driver=Mock(), existing_opened=Mock())
+        cleanup = patch(
+            "core.browser_twofa_change.twofa_change_cleanup.run_cleanup",
+            return_value={
+                "status": "complete", "passkeys_removed": True,
+                "logout_all_confirmed": True, "removed_count": 0,
+                "error": None, "retryable": False,
+            },
+        )
+        cleanup.start()
+        self.addCleanup(cleanup.stop)
+        marker = patch("core.browser_twofa_change.db.claim_twofa_change", return_value={
+            "account_id": 7, "created": False, "generation": "post-auth-generation", "access_token": "old-token",
+        })
+        marker.start()
+        self.addCleanup(marker.stop)
         for target in (
             "core.personal_info_codex.verify_live_identity",
             "core.personal_info_codex._codex_route_skip_reason",
@@ -360,9 +375,11 @@ class TwofaPostAuthTests(unittest.TestCase):
                 driver.get.assert_not_called()
                 driver.execute_script.assert_not_called()
 
-    def test_stored_token_change_stops_without_verified_session_and_cleans_up(self):
+    @patch("core.account_security._read_chatgpt_session_once")
+    def test_stored_token_change_stops_without_verified_session_and_cleans_up(self, read_session):
         events = []
-        profile = SimpleNamespace(provider="roxy", driver=Mock(), existing_opened=Mock())
+        profile = SimpleNamespace(provider="roxy", driver=Mock(current_url="https://chatgpt.com/"), existing_opened=Mock())
+        read_session.return_value = {"accessToken": "stored-token", "user": {"email": self.item.email}}
         profile.close = Mock(side_effect=lambda: events.append("close"))
         profile.cleanup = Mock(side_effect=lambda: events.append("cleanup"))
 
@@ -390,16 +407,21 @@ class TwofaPostAuthTests(unittest.TestCase):
             patch("core.browser_twofa_login._login_existing_account") as browser_login,
             patch("core.personal_info_codex.run_personal_info_codex_and_record") as codex,
             patch("core.personal_info_codex.record_personal_info_codex", side_effect=lambda *_a: events.append("codex_failed")) as record,
+            patch("core.browser_twofa_change.twofa_change_cleanup.run_cleanup", return_value={
+                "status": "failed", "passkeys_removed": False, "logout_all_confirmed": False,
+                "removed_count": 0, "error": "Không xác minh được phiên", "retryable": False,
+            }),
         ):
             result = run_twofa_change(
                 self.item, login_codex_after_change=True, progress_index=0,
                 progress_callback=lambda _i, update: events.append("codex_running") if update.get("codex") else None,
             )
 
-        self.assertTrue(result["ok"])
+        self.assertFalse(result["ok"])
         self.assertTrue(result["persisted"])
         self.assertEqual(result["codex"]["status"], "failed")
         self.assertTrue(result["access_token_saved"])
+        self.assertEqual(result["security_cleanup"]["status"], "failed")
         browser_login.assert_not_called()
         codex.assert_not_called()
         record.assert_called_once_with(self.item.email, result["codex"])
@@ -450,7 +472,10 @@ class TwofaPostAuthTests(unittest.TestCase):
         with (
             patch("core.browser_twofa_change.db.get_account_by_email", return_value={"id": 7}),
             patch("core.browser_twofa_change.open_browser_profile", return_value=profile),
-            patch("core.browser_twofa_change.change_twofa_in_browser", return_value={"ok": True, "new_totp_secret": "NEWSECRET"}) as change,
+            patch("core.browser_twofa_change.change_twofa_in_browser", return_value={
+                "ok": True, "new_totp_secret": "NEWSECRET", "access_token": "fresh-token",
+            }) as change,
+            patch("core.browser_twofa_change.db.update_account_access_token", return_value=True),
             patch("core.browser_twofa_change.db.update_account_2fa", return_value=True),
             patch("core.browser_twofa_change.preferred_account_proxy") as proxy,
             patch("core.twofa_change_post_auth.run_twofa_post_auth", side_effect=RuntimeError("NEWSECRET")),

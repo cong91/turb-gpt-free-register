@@ -1,0 +1,25 @@
+# codebase-memory index exclusions — runtime data only, never source code.
+# Note: index also respects .gitignore (accounts/, turb.sqlite3, .zcode/ ...
+# are already covered there). This file adds only runtime extras.
+turb.sqlite3
+turb.sqlite3-*
+cdk_inventory.sqlite3
+cdk_inventory.sqlite3-*
+otp_identity.sqlite3
+otp_identity.sqlite3-*
+gmail_cdk_batches.sqlite3
+gmail_cdk_batches.sqlite3-*
+roxy_profile_manager*.sqlite3
+roxy_profile_manager*.sqlite3-*
+artifacts/
+注册日志/
+accounts/
+codex_accounts/
+codex_agent_accounts/
+diagnostics_sqlite_lock/
+migration-backups-origin-first/
+.mypy_cache/
+.planning/
+.pytest_cache/
+.ruff_cache/
+__pycache__/

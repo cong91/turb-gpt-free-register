@@ -57,7 +57,7 @@ def _persist(account_id: int, result: dict) -> None:
         db.update_account_pay153_promotion(account_id, result)
     except Exception as exc:  # noqa: BLE001 - preserve the provider result for the caller.
         logger.warning(
-            "[PAY.153][Promotion] 保存账号状态失败: account_id=%s error=%s: %s",
+            "[PAY.153][Promotion] Lưu trạng thái tài khoản thất bại: account_id=%s error=%s: %s",
             account_id,
             type(exc).__name__,
             str(exc)[:180],

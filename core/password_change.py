@@ -20,11 +20,13 @@ from dataclasses import field as dataclass_field
 from urllib.parse import urlencode
 
 from core import db
-from core.account_export import BrowserPageTransport, fetch_session
+from core.chatgpt_session_auth import fetch_session
+from core.browser_transport import BrowserPageTransport
 from core.account_security import _should_try_oauth_fallback
 from core.browser_challenge import (
     wait_for_browser_challenge as _wait_for_browser_challenge,
 )
+from core.browser_chatgpt_session import _fetch_chatgpt_session
 from core.browser_credential_login import classify_login_state
 from core.browser_page_actions import (
     _clear_otp_inputs,
@@ -47,7 +49,6 @@ from core.email_provider import (
 )
 from core.humanize import delay as human_delay
 from core.openai_auth import AccountUnusableError, account_unusable_error_message
-from core.registration_flow import _fetch_chatgpt_session
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,7 @@ _NEW_PASSWORD_FILL_TIMEOUT = 60.0
 _NEW_PASSWORD_SUBMIT_WAIT = 20.0
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
-# Same-origin scripts mirroring core/account_export.py::BrowserPageTransport:
+# Same-origin scripts mirroring core/browser_transport.py::BrowserPageTransport:
 # page fetch keeps the logged-in cookie session; 15s AbortController caps each
 # call so a hung renderer cannot block the driver thread forever.
 _CSRF_FETCH_SCRIPT = r"""

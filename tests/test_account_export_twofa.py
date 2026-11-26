@@ -1,143 +1,66 @@
-# -*- coding: utf-8 -*-
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
-import core.account_export as account_export
-
-
-class _CircuitSession:
-    def __init__(self):
-        self.blocked_until = 0.0
-        self.blocked_reason = ""
-        self.reset_count = 0
-
-    def reset_circuit_breaker(self):
-        self.reset_count += 1
-        self.blocked_until = 0.0
-        self.blocked_reason = ""
+from core.browser_transport import _ScriptResponse
+from core.chatgpt_session_auth import reauth_login_after_session_timeout
 
 
-class AccountExportTwofaTests(unittest.TestCase):
-    def test_authorize_403_reuses_cf_cookie_and_retries(self):
-        session = _CircuitSession()
-        calls = []
+class SessionReauthRecoveryTests(unittest.TestCase):
+    def test_retryable_csrf_failure_restarts_auth_and_navigates_the_callback(self):
+        email = "user@example.invalid"
+        csrf_url = "https://chatgpt.com/api/auth/csrf"
+        auth_url = "https://auth.openai.com/authorize?state=fixture"
+        otp_url = "https://auth.openai.com/email-verification"
+        callback_url = "https://chatgpt.com/api/auth/callback/openai?code=fixture"
+        session = Mock(device_id="device")
+        session.get_nextauth_headers.return_value = {}
+        session.get_auth_navigate_headers.return_value = {}
+        session.get_auth_headers.return_value = {}
+        session.get.side_effect = [
+            TimeoutError("CSRF request timed out"),
+            _ScriptResponse({"status": 200, "url": csrf_url, "json": {"csrfToken": "csrf-fixture"}}),
+            _ScriptResponse({"status": 200, "url": otp_url}),
+        ]
+        session.post.side_effect = [
+            _ScriptResponse({"status": 200, "json": {"url": auth_url}}),
+            _ScriptResponse({"status": 200, "json": {"continue_url": callback_url}}),
+        ]
 
-        def follow(_session, _auth_url):
-            calls.append(1)
-            if len(calls) == 1:
-                session.blocked_until = 9999999999.0
-                session.blocked_reason = "HTTP 403 from authorize"
-                raise RuntimeError("HTTP 403 from authorize")
-            return "https://auth.openai.com/email-verification"
-
-        with patch.object(account_export, "_follow_reauth", side_effect=follow), patch(
-            "config.twofa.TWOFA_REAUTH_MAX_ATTEMPTS", 3
-        ), patch("config.twofa.TWOFA_REAUTH_RETRY_DELAY", 0), patch.object(
-            account_export.time, "sleep"
-        ) as sleep:
-            result = account_export._follow_reauth_with_retry(
-                session, "https://auth.openai.com/api/accounts/authorize?state=test"
-            )
-
-        self.assertEqual(result, "https://auth.openai.com/email-verification")
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(session.reset_count, 1)
-        sleep.assert_not_called()
-
-    def test_reauth_403_is_retried_after_circuit_reset(self):
-        session = _CircuitSession()
-        calls = []
-
-        def trigger(_session, _email):
-            calls.append(1)
-            if len(calls) < 3:
-                session.blocked_until = 9999999999.0
-                session.blocked_reason = "HTTP 403 from csrf"
-                raise RuntimeError("HTTP 403 from csrf")
-            return "https://auth.example/authorize"
-
-        with patch.object(account_export, "_trigger_reauth", side_effect=trigger), patch(
-            "config.twofa.TWOFA_REAUTH_MAX_ATTEMPTS", 3
-        ), patch("config.twofa.TWOFA_REAUTH_RETRY_DELAY", 0), patch.object(
-            account_export.time, "sleep"
-        ) as sleep:
-            result = account_export._trigger_reauth_with_retry(
-                session, "user@example.com"
-            )
-
-        self.assertEqual(result, "https://auth.example/authorize")
-        self.assertEqual(len(calls), 3)
-        self.assertEqual(session.reset_count, 2)
-        sleep.assert_not_called()
-
-    def test_reauth_business_400_is_not_retried(self):
-        session = _CircuitSession()
-        with patch.object(
-            account_export, "_trigger_reauth", side_effect=RuntimeError("HTTP 400 invalid request")
-        ) as trigger, patch("config.twofa.TWOFA_REAUTH_MAX_ATTEMPTS", 3):
-            with self.assertRaisesRegex(RuntimeError, "HTTP 400"):
-                account_export._trigger_reauth_with_retry(
-                    session, "user@example.com"
-                )
-
-        trigger.assert_called_once()
-        self.assertEqual(session.reset_count, 0)
-
-    def test_optional_bootstrap_403_does_not_block_reauth(self):
-        session = _CircuitSession()
-
-        def bootstrap_with_403(*_args, **_kwargs):
-            session.blocked_until = 9999999999.0
-            session.blocked_reason = (
-                "HTTP 403 from https://chatgpt.com/backend-api/accounts/optimized/check"
-            )
-
-        def assert_reauth_can_start(_session, _email):
-            self.assertEqual(session.blocked_until, 0.0)
-            self.assertEqual(session.blocked_reason, "")
-            raise RuntimeError("stop-after-assert")
-
-        with patch(
-            "core.chatgpt_bootstrap.authenticated_bootstrap",
-            side_effect=bootstrap_with_403,
-        ), patch.object(account_export, "human_delay"), patch.object(
-            account_export, "_trigger_reauth", side_effect=assert_reauth_can_start
+        with (
+            patch("core.chatgpt_session_auth.time", Mock(time=Mock(side_effect=[100.0, 200.0]))),
+            patch("core.chatgpt_session_auth.human_delay"),
+            patch("core.email_provider.snapshot_verification_code", return_value=None),
+            patch("core.email_provider.wait_for_otp", return_value="123456") as wait_for_otp,
+            patch("core.email_provider.acknowledge_verification_code") as acknowledge,
+            patch("core.openai_auth.send_email_otp") as resend,
         ):
-            with self.assertRaisesRegex(RuntimeError, "stop-after-assert"):
-                account_export.setup_2fa(
-                    session,
-                    "user@example.com",
-                    access_token="access-token",
-                )
+            reauth_login_after_session_timeout(session, email)
 
-        self.assertEqual(session.reset_count, 1)
+        self.assertEqual([request.args[0] for request in session.get.call_args_list], [csrf_url, csrf_url, auth_url])
+        self.assertEqual(session.navigate.call_args_list, [call("https://chatgpt.com/"), call(callback_url)])
+        resend.assert_called_once_with(session, referer=otp_url)
+        wait_for_otp.assert_called_once_with(
+            email, after_ts=200.0, before_code=None, stage="registration_reauth_email_otp",
+        )
+        acknowledge.assert_called_once_with(email, "123456", stage="registration_reauth_email_otp")
 
-    def test_bootstrap_exception_also_clears_circuit(self):
-        session = _CircuitSession()
+    def test_reauth_stops_on_non_retryable_csrf_responses(self):
+        csrf_url = "https://chatgpt.com/api/auth/csrf"
+        for status in (400, 403):
+            with self.subTest(status=status):
+                session = Mock()
+                session.get.return_value = _ScriptResponse({"status": status, "url": csrf_url})
+                with (
+                    patch("core.email_provider.snapshot_verification_code", return_value=None),
+                    patch("core.email_provider.wait_for_otp") as wait_for_otp,
+                    self.assertRaisesRegex(RuntimeError, f"HTTP {status}"),
+                ):
+                    reauth_login_after_session_timeout(session, "user@example.invalid")
 
-        def bootstrap_failure(*_args, **_kwargs):
-            session.blocked_until = 9999999999.0
-            session.blocked_reason = "HTTP 403 from optional bootstrap"
-            raise RuntimeError("bootstrap failed")
-
-        def assert_reauth_can_start(_session, _email):
-            self.assertEqual(session.blocked_until, 0.0)
-            raise RuntimeError("stop-after-assert")
-
-        with patch(
-            "core.chatgpt_bootstrap.authenticated_bootstrap",
-            side_effect=bootstrap_failure,
-        ), patch.object(account_export, "human_delay"), patch.object(
-            account_export, "_trigger_reauth", side_effect=assert_reauth_can_start
-        ):
-            with self.assertRaisesRegex(RuntimeError, "stop-after-assert"):
-                account_export.setup_2fa(
-                    session,
-                    "user@example.com",
-                    access_token="access-token",
-                )
-
-        self.assertEqual(session.reset_count, 1)
+                self.assertEqual([request.args[0] for request in session.get.call_args_list], [csrf_url])
+                session.post.assert_not_called()
+                session.navigate.assert_not_called()
+                wait_for_otp.assert_not_called()
 
 
 if __name__ == "__main__":

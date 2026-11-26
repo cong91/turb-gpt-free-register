@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from core import registration_flow, roxy_registration
+from tests.test_force_password_flow import _patch_owned_twofa_setup
 
 
 class RoxyRegistrationRetryTests(unittest.TestCase):
@@ -44,8 +45,8 @@ class RoxyRegistrationRetryTests(unittest.TestCase):
                 )
             )
             stack.enter_context(patch("core.roxy_registration.resolve_email_source", return_value="paymesh"))
-            stack.enter_context(patch("core.registration_flow.checkpoint_account_data", checkpoint))
-            stack.enter_context(patch("core.roxy_registration.save_account_data", save))
+            stack.enter_context(patch("core.account_persistence.checkpoint_account_data", checkpoint))
+            stack.enter_context(patch("core.account_persistence.save_account_data", save))
             stack.enter_context(patch("config.twofa.ENABLE_2FA", False))
             stack.enter_context(patch("config.register.AUTO_PLAN_CHECK_AFTER_REGISTER", False))
             stack.enter_context(patch("config.register.AUTO_CODEX_FOR_FREE_AFTER_REGISTER", False))
@@ -109,7 +110,6 @@ class RoxyRegistrationRetryTests(unittest.TestCase):
                 "core.registration_flow._check_manual_stop",
                 "core.roxy_registration._complete_email_otp",
                 "core.registration_flow.human_delay",
-                "core.roxy_registration.db.update_account_2fa",
                 "core.roxy_registration.post_register_dwell",
             ):
                 stack.enter_context(patch(target))
@@ -125,15 +125,18 @@ class RoxyRegistrationRetryTests(unittest.TestCase):
                 )
             )
             stack.enter_context(patch("core.roxy_registration.resolve_email_source", return_value="gmail_api_url"))
-            stack.enter_context(patch("core.registration_flow.checkpoint_account_data", return_value=7))
-            stack.enter_context(patch("core.account_export.setup_2fa_for_registration", return_value="TOTPSECRET"))
+            stack.enter_context(patch("core.account_persistence.checkpoint_account_data", return_value=7))
+            _patch_owned_twofa_setup(
+                stack, "core.roxy_registration", email=email, account_id=7,
+                password="openai-password", setup_return_value="TOTPSECRET",
+            )
             stack.enter_context(
                 patch("core.registration_auto_codex.run_registration_auto_codex", side_effect=run_auto)
             )
             run_codex = stack.enter_context(
                 patch("core.codex_oauth.run_codex_oauth", return_value=codex_result)
             )
-            stack.enter_context(patch("core.roxy_registration.save_account_data", return_value=7))
+            stack.enter_context(patch("core.account_persistence.save_account_data", return_value=7))
             stack.enter_context(patch("config.twofa.ENABLE_2FA", True))
             stack.enter_context(patch("config.codex.ENABLE_CODEX_AUTO", False))
             stack.enter_context(patch("config.register.AUTO_PLAN_CHECK_AFTER_REGISTER", False))

@@ -160,7 +160,8 @@ class LiveCheckServiceTests(unittest.TestCase):
             patch.object(live_check_service, "check_account_liveness", side_effect=[failed, success]) as check,
             patch.object(live_check_service.db, "mark_account_live_check_running", return_value=True),
             patch.object(live_check_service.db, "get_account", return_value={}),
-            patch.object(live_check_service.db, "update_account_liveness"),
+            patch.object(live_check_service.db, "get_account_token_snapshot", return_value={"token_generation": None}),
+            patch.object(live_check_service.db, "update_account_liveness", return_value=True),
             patch.object(live_check_service, "_append_log"),
         ):
             result = live_check_service._run_live_check(
@@ -216,7 +217,8 @@ class LiveCheckServiceTests(unittest.TestCase):
             patch.object(live_check_service, "check_account_liveness", side_effect=[failed, direct_failed]) as check,
             patch.object(live_check_service.db, "mark_account_live_check_running", return_value=True),
             patch.object(live_check_service.db, "get_account", return_value={}),
-            patch.object(live_check_service.db, "update_account_liveness"),
+            patch.object(live_check_service.db, "get_account_token_snapshot", return_value={"token_generation": None}),
+            patch.object(live_check_service.db, "update_account_liveness", return_value=True),
             patch.object(live_check_service, "_append_log"),
         ):
             result = live_check_service._run_live_check(
@@ -249,7 +251,8 @@ class LiveCheckServiceTests(unittest.TestCase):
             patch.object(live_check_service, "check_account_liveness", return_value=failed) as check,
             patch.object(live_check_service.db, "mark_account_live_check_running", return_value=True),
             patch.object(live_check_service.db, "get_account", return_value={}),
-            patch.object(live_check_service.db, "update_account_liveness"),
+            patch.object(live_check_service.db, "get_account_token_snapshot", return_value={"token_generation": None}),
+            patch.object(live_check_service.db, "update_account_liveness", return_value=True),
             patch.object(live_check_service, "_append_log"),
             patch("core.live_check_browser.browser_refresh_session", return_value=browser_ok) as browser_refresh,
         ):
@@ -284,7 +287,8 @@ class LiveCheckServiceTests(unittest.TestCase):
             patch.object(live_check_service, "check_account_liveness", return_value=failed),
             patch.object(live_check_service.db, "mark_account_live_check_running", return_value=True),
             patch.object(live_check_service.db, "get_account", return_value={}),
-            patch.object(live_check_service.db, "update_account_liveness"),
+            patch.object(live_check_service.db, "get_account_token_snapshot", return_value={"token_generation": None}),
+            patch.object(live_check_service.db, "update_account_liveness", return_value=True),
             patch.object(live_check_service, "_append_log"),
             patch("core.live_check_browser.browser_refresh_session", side_effect=RuntimeError("roxy down")),
         ):

@@ -73,6 +73,9 @@ def _login_and_save_account(
 
     profile = None
     try:
+        snapshot = db.get_account_token_snapshot(account_id, expected_email=email)
+        if snapshot is None:
+            raise RuntimeError("账号不存在、邮箱已变更或安全操作正在进行")
         with selected_account_proxy(
             network_mode,
             rotating_scope=PLAN_IMPORT_LOGIN_PROXY_SCOPE,
@@ -84,8 +87,13 @@ def _login_and_save_account(
                 profile.driver,
                 TwofaChangeInput(email=email, password=password, current_totp_secret=totp_secret),
             )
-            if not db.update_account_access_token(account_id, access_token=access_token):
-                raise RuntimeError("无法把登录后的 accessToken 写入账号")
+            if not db.update_account_access_token(
+                account_id,
+                access_token=access_token,
+                expected_email=email,
+                expected_token_generation=snapshot["token_generation"],
+            ):
+                raise RuntimeError("账号状态已变更，无法保存登录后的 accessToken")
             return {"ok": True, "network_mode": resolved_mode}
     except Exception as exc:  # noqa: BLE001 - one failed login must not stop the batch.
         error_code = str(getattr(exc, "error_code", "") or "").strip().lower()
@@ -117,10 +125,12 @@ def _mark_login_failed(
     *,
     stage: str = "login",
     account_status: str | None = None,
+    expected_email: str | None = None,
 ) -> None:
     try:
         updated = db.update_account_plan_check(
             acc_id=account_id,
+            expected_email=expected_email,
             result={
                 "ok": False,
                 "error": str(error or "账号登录失败")[:240],
@@ -161,24 +171,30 @@ def _run_login_then_plan_check(
                 str(error or "账号登录失败"),
                 stage="login",
                 account_status=str(account_status or "").strip().lower() or None,
+                expected_email=email,
             )
             return
 
-        account = db.get_account(account_id) or {}
-        access_token = str(account.get("access_token") or "").strip()
+        snapshot = db.get_account_token_snapshot(account_id, expected_email=email)
+        access_token = str(snapshot.get("access_token") or "").strip() if snapshot else ""
         if not access_token:
-            _mark_login_failed(account_id, "登录完成但没有保存 accessToken", stage="login")
+            _mark_login_failed(
+                account_id, "登录完成但账号 token 不可用", stage="login", expected_email=email,
+            )
             return
         queued = enqueue(
             account_id=account_id,
-            email=str(account.get("email") or email),
+            email=email,
             access_token=access_token,
             trigger="manual_import",
             proxy=None,
             timezone_offset_min="-",
         )
         if not queued.get("accepted"):
-            _mark_login_failed(account_id, queued.get("error") or "账号无法进入套餐检查队列", stage="plan")
+            _mark_login_failed(
+                account_id, queued.get("error") or "账号无法进入套餐检查队列",
+                stage="plan", expected_email=email,
+            )
     except Exception as exc:  # noqa: BLE001 - isolate one account from the batch.
         error_text = str(exc)
         error_code = str(getattr(exc, "error_code", "") or "").strip().lower()
@@ -189,6 +205,7 @@ def _run_login_then_plan_check(
             account_unusable_message(error_code) if error_code else f"{type(exc).__name__}: {error_text[:180]}",
             stage="login",
             account_status="deactivated" if error_code else None,
+            expected_email=email,
         )
 
 

@@ -118,7 +118,7 @@ def confirm_local_setup_intent(
     candidate_pm = str(candidate_pm)
     if not setup_id.startswith("seti_") or not client_secret or not candidate_pm.startswith("pm_"):
         log(
-            f"[{provider}] SetupIntent 直连补交条件不足："
+            f"[{provider}] Thiếu điều kiện để xác nhận SetupIntent trực tiếp: "
             f"setup_id={bool(setup_id)} client_secret={bool(client_secret)} "
             f"pm_id={bool(candidate_pm.startswith('pm_') and candidate_pm)}"
         )
@@ -219,7 +219,7 @@ def confirm_local_setup_intent(
             headers = dict(sc._stripe_headers())
             headers["Stripe-Version"] = api_version
             log(
-                f"[{provider}] SetupIntent 直连补交：variant={variant_name} "
+                f"[{provider}] Xác nhận SetupIntent trực tiếp: variant={variant_name} "
                 f"amount={mandate_amount} mandate_keys={','.join(mandate_keys) or '-'} "
                 f"api={api_version.split(';')[0]}"
             )
@@ -232,13 +232,13 @@ def confirm_local_setup_intent(
                 )
             except Exception as exc:  # noqa: BLE001
                 last_error = f"{type(exc).__name__}: {exc}"
-                log(f"[{provider}] SetupIntent 直连补交异常：{last_error}")
+                log(f"[{provider}] Ngoại lệ khi xác nhận SetupIntent trực tiếp: {type(exc).__name__}")
                 continue
             resp_text = getattr(resp, "text", "") or ""
             status_code = getattr(resp, "status_code", 0)
             if status_code != 200:
-                last_error = f"HTTP {status_code}: {resp_text[:360]}"
-                log(f"[{provider}] SetupIntent 直连补交失败 [{status_code}]: {resp_text[:360]}")
+                last_error = f"HTTP {status_code}"
+                log(f"[{provider}] Xác nhận SetupIntent trực tiếp thất bại [{status_code}]")
                 continue
             try:
                 payload = resp.json() or {}
@@ -247,7 +247,7 @@ def confirm_local_setup_intent(
                 continue
             next_action = payload.get("next_action") or {}
             log(
-                f"[{provider}] SetupIntent 直连补交返回：status={payload.get('status') or ''} "
+                f"[{provider}] Kết quả xác nhận SetupIntent trực tiếp: status={payload.get('status') or ''} "
                 f"next_action={next_action.get('type') or ''}"
             )
             merged = dict(payment_page)
@@ -261,7 +261,7 @@ def confirm_local_setup_intent(
                     merged["submission_attempt"] = submission
             return merged
     if last_error:
-        log(f"[{provider}] SetupIntent 直连补交全部变体失败：{last_error[:300]}")
+        log(f"[{provider}] Tất cả biến thể xác nhận SetupIntent trực tiếp đều thất bại: {last_error[:120]}")
     return payment_page
 
 
@@ -741,7 +741,7 @@ def confirm_provider_payment(
         # iDEAL 2.0 performs issuer selection on the hosted redirect page.
         # Sending the legacy `ideal[bank]` field can make newer PaymentIntent /
         # SetupIntent revisions reject the confirm payload.
-        log(f"[ideal] 忽略旧版银行参数 {ideal_bank}，由 iDEAL 跳转页选择银行")
+        log(f"[ideal] Bỏ qua tham số ngân hàng cũ {ideal_bank}; chọn ngân hàng trên trang chuyển hướng iDEAL")
     if billing.get("tax_id"):
         data["payment_method_data[billing_details][tax_id]"] = billing["tax_id"]
     consent = init_resp.get("consent_collection") or {}
@@ -788,8 +788,8 @@ def confirm_provider_payment(
                 else ""
             ) or ((init_resp.get("setup_intent") or {}).get("usage") if isinstance(init_resp.get("setup_intent"), dict) else "")
             log(
-                "[ideal] 0 元 Checkout 使用 SetupIntent；"
-                f"setup_usage={setup_usage or 'merchant-default'}，银行选择由 redirect_to_url 完成"
+                "[ideal] Checkout 0 đồng dùng SetupIntent; "
+                f"setup_usage={setup_usage or 'merchant-default'}; chọn ngân hàng qua redirect_to_url"
             )
         if provider == "upi":
             upi_options = (
@@ -800,10 +800,10 @@ def confirm_provider_payment(
             mandate_options = upi_options.get("mandate_options") or {}
             ctx["server_upi_mandate_present"] = bool(mandate_options)
             log(
-                "[upi] 0 元 Checkout 使用 SetupIntent；"
-                f"服务端 mandate_options={'present' if mandate_options else 'missing'}。"
-                "付费 UPI 使用 PaymentIntent，可由首笔支付生成授权；"
-                "0 元授权需要 Checkout 创建阶段写入 UPI mandate 配置。"
+                "[upi] Checkout 0 đồng dùng SetupIntent; "
+                f"mandate_options phía máy chủ={'present' if mandate_options else 'missing'}."
+                "UPI trả phí dùng PaymentIntent; khoản thanh toán đầu tiên có thể tạo ủy quyền; "
+                "ủy quyền 0 đồng cần cấu hình UPI mandate trong giai đoạn tạo Checkout."
             )
         data.pop("elements_options_client[saved_payment_method][enable_save]", None)
         data.pop("elements_options_client[saved_payment_method][enable_redisplay]", None)
@@ -878,7 +878,7 @@ def confirm_provider_payment(
                 removed = True
         if not removed:
             break
-        log(f"[stripe] confirm 移除当前版本不支持参数：{unknown_param}")
+        log(f"[stripe] confirm đã loại bỏ tham số không được phiên bản hiện tại hỗ trợ: {unknown_param}")
     if resp is None or getattr(resp, "status_code", 0) != 200:
         raise RuntimeError(
             f"{provider} confirm [{getattr(resp, 'status_code', '?')}]: "
@@ -926,7 +926,7 @@ def enrich_ideal_redirect(http, redirect_url: str, log: Callable[[str], None]) -
         parsed = urlsplit(final_url)
         prefix = "/transactions/"
         if parsed.netloc.lower() != "pay.ideal.nl" or prefix not in parsed.path:
-            log(f"[ideal] 跳转页已生成：{parsed.netloc or 'unknown-host'}")
+            log(f"[ideal] Trang chuyển hướng đã được tạo: {parsed.netloc or 'unknown-host'}")
             return {"provider_redirect_url": final_url}
         transaction_path = parsed.path.split(prefix, 1)[1]
         api_url = f"https://pay.ideal.nl/api/v1/transactions/{transaction_path}/initiate"
@@ -954,7 +954,7 @@ def enrich_ideal_redirect(http, redirect_url: str, log: Callable[[str], None]) -
             timeout=45,
         )
         if getattr(init_resp, "status_code", 0) != 200:
-            log(f"[ideal] 二维码初始化 HTTP {getattr(init_resp, 'status_code', '?')}，保留支付页链接")
+            log(f"[ideal] Khởi tạo mã QR HTTP {getattr(init_resp, 'status_code', '?')}; giữ lại liên kết trang thanh toán")
             return {"provider_redirect_url": final_url}
         payload = init_resp.json() or {}
         qr_url = str(payload.get("qrCodeUrl") or "")
@@ -1009,13 +1009,13 @@ def enrich_ideal_redirect(http, redirect_url: str, log: Callable[[str], None]) -
                 except Exception:  # noqa: BLE001, S110
                     pass
             except Exception as exc:  # noqa: BLE001
-                log(f"[ideal] 二维码图片生成提示：{type(exc).__name__}")
-            log(f"[ideal] 二维码已提取，银行入口 {len(result['ideal_supported_issuers'])} 个")
+                log(f"[ideal] Thông báo khi tạo ảnh mã QR: {type(exc).__name__}")
+            log(f"[ideal] Đã trích xuất mã QR; có {len(result['ideal_supported_issuers'])} cổng ngân hàng")
         else:
-            log("[ideal] 支付页已打开，但初始化响应未包含 qrCodeUrl")
+            log("[ideal] Đã mở trang thanh toán nhưng phản hồi khởi tạo không có qrCodeUrl")
         return result
     except Exception as exc:  # noqa: BLE001
-        log(f"[ideal] 二维码提取提示：{type(exc).__name__}: {str(exc)[:180]}")
+        log(f"[ideal] Thông báo khi trích xuất mã QR: {type(exc).__name__}")
         return {"provider_redirect_url": canonical_ideal_payment_url(redirect_url)}
 
 
@@ -1147,11 +1147,11 @@ def stripe_to_provider(
         except (TypeError, ValueError):
             already_zero = str(original_checkout_amount).strip() in {"0", "0.0", "0.00"}
         if already_zero:
-            log("[promo] Checkout 创建时金额已为 0，保留 Stage1 原生 mandate 配置")
+            log("[promo] Số tiền đã là 0 khi tạo Checkout; giữ cấu hình mandate gốc của Stage1")
             ctx["original_checkout_amount"] = original_checkout_amount
         else:
             apply_promo_callback(processor)
-            log("[promo] 优惠更新完成，重新初始化 Stripe 并获取新鲜 elements_session_id")
+            log("[promo] Đã cập nhật ưu đãi; khởi tạo lại Stripe và lấy elements_session_id mới")
             init_data, version, ctx = sc.init_checkout(http, session_id, pk, profile, log)
             ctx["original_checkout_amount"] = original_checkout_amount
             methods = ctx.get("payment_method_types") or []
@@ -1177,7 +1177,7 @@ def stripe_to_provider(
     promo_applied = None
     if require_zero_due:
         if late_promo:
-            log(f"[promo] 本轮延后到 PaymentMethod 挂载后应用优惠，当前 amount={checkout_amount}")
+            log(f"[promo] Lùi áp dụng ưu đãi đến sau khi gắn PaymentMethod trong lượt này, amount hiện tại={checkout_amount}")
         else:
             if checkout_amount is None:
                 raise RuntimeError("优惠金额校验失败：Stripe 未返回今日应付金额")
@@ -1199,19 +1199,19 @@ def stripe_to_provider(
                         "UPI 仅在 Stripe 返回 mandate_options 时继续生成。"
                     )
             if provider == "pix":
-                log("[promo] 第 5/7 步：返回 BR 主链路并校验通过，Stripe 今日应付 amount=0")
+                log("[promo] Bước 5/7: đã quay lại luồng BR chính và xác minh thành công; số tiền Stripe đến hạn hôm nay amount=0")
             else:
-                log("[promo] Plus 首月免费校验通过：Stripe 今日应付 amount=0")
+                log("[promo] Đã xác minh Plus miễn phí tháng đầu: số tiền Stripe đến hạn hôm nay amount=0")
     sc.snapshot_billing(chatgpt_http, access_token, session_id, processor, billing, log)
 
     if provider == "pix":
-        log("[pix] 第 6/7 步：创建独立 PIX PaymentMethod")
+        log("[pix] Bước 6/7: tạo PaymentMethod PIX riêng")
     elif provider == "upi":
-        log("[upi] 正在创建独立 UPI PaymentMethod")
+        log("[upi] Đang tạo PaymentMethod UPI riêng")
     elif provider == "momo":
-        log("[momo] 正在创建 MoMo 支付请求")
+        log("[momo] Đang tạo yêu cầu thanh toán MoMo")
     elif provider == "twint":
-        log("[twint] 正在创建独立 TWINT PaymentMethod")
+        log("[twint] Đang tạo PaymentMethod TWINT riêng")
     payment_method_id = ""
     if provider in {"pix", "upi", "momo", "twint"} and local_method_strategy == "standalone":
         payment_method_id = create_provider_payment_method(
@@ -1225,7 +1225,7 @@ def stripe_to_provider(
             log,
         )
     elif provider in {"pix", "upi", "momo", "twint"}:
-        log(f"[stripe] {provider} 本轮使用 {local_method_strategy} inline PaymentMethod 提交")
+        log(f"[stripe] Lượt này {provider} gửi PaymentMethod inline theo chiến lược {local_method_strategy}")
     confirm = confirm_provider_payment(
         http, pk, session_id, provider, init_data, version, ctx, profile, log,
         ideal_bank=ideal_bank,
@@ -1235,7 +1235,7 @@ def stripe_to_provider(
     initial_setup = confirm.get("setup_intent") or {}
     initial_action = sc._find_next_action(confirm)
     log(
-        f"[{provider}] confirm 返回：submission_state={initial_submission.get('state') or ''} "
+        f"[{provider}] Kết quả confirm: submission_state={initial_submission.get('state') or ''} "
         f"setup_status={initial_setup.get('status') or ''} "
         f"next_action={initial_action.get('type') or ''} "
         f"failure={provider_failure_detail(confirm)}"
@@ -1251,14 +1251,14 @@ def stripe_to_provider(
             if cand.startswith("pm_"):
                 payment_method_id = cand
                 ctx["payment_method_id"] = cand
-                log(f"[{provider}] 从 confirm 回填 payment_method={cand}")
+                log(f"[{provider}] Lấy payment_method từ phản hồi confirm={cand}")
                 break
     out = extract_provider_result(confirm, provider)
     if not out.get("provider_redirect_url") and not out.get("qr_image_png") and not out.get("qr_data"):
         sub = confirm.get("submission_attempt") or {}
         if sub.get("state") == "requires_approval" and approve_callback:
             if late_promo and apply_promo_callback:
-                log(f"[{provider}] PaymentMethod 已挂载，开始延后应用优惠")
+                log(f"[{provider}] PaymentMethod đã được gắn; bắt đầu áp dụng ưu đãi trễ")
                 apply_promo_callback(processor)
                 _promo_init, _promo_version, promo_ctx = sc.init_checkout(http, session_id, pk, profile, log)
                 promo_amount = promo_ctx.get("checkout_amount")
@@ -1269,7 +1269,7 @@ def stripe_to_provider(
                 if not promo_applied:
                     raise RuntimeError(f"延后应用优惠未归零：Stripe 今日应付 amount={promo_amount}")
                 checkout_amount = promo_amount
-                log(f"[{provider}] 延后优惠金额校验通过：Stripe 今日应付 amount=0")
+                log(f"[{provider}] Đã xác minh ưu đãi trễ: số tiền Stripe đến hạn hôm nay amount=0")
             approve_callback(processor)
             # The first confirm has already attached the local PaymentMethod.
             # Re-confirming with inline payment_method_data creates a second
@@ -1287,7 +1287,7 @@ def stripe_to_provider(
             decline = payment_decline(confirm)
             failure_detail = provider_failure_detail(confirm)
             if failure_detail:
-                log(f"[{provider}] approval 后失败详情：{failure_detail}")
+                log(f"[{provider}] Chi tiết lỗi sau approval: {failure_detail}")
 
             setup_status = str((confirm.get("setup_intent") or {}).get("status") or "").lower()
             need_setup_recover = (
@@ -1305,8 +1305,8 @@ def stripe_to_provider(
             if need_setup_recover:
                 recover_pm = payment_method_id or str(ctx.get("payment_method_id") or "")
                 log(
-                    f"[{provider}] approval 后 SetupIntent 未产出动作，"
-                    f"尝试直连补交 pm={bool(recover_pm)} setup_status={setup_status or '-'}"
+                    f"[{provider}] SetupIntent không tạo hành động sau approval, "
+                    f"thử xác nhận trực tiếp pm={bool(recover_pm)} setup_status={setup_status or '-'}"
                 )
                 confirm = confirm_local_setup_intent(
                     http,
@@ -1321,11 +1321,11 @@ def stripe_to_provider(
                 decline = payment_decline(confirm)
                 failure_detail = provider_failure_detail(confirm)
                 if failure_detail:
-                    log(f"[{provider}] SetupIntent 补交后详情：{failure_detail}")
+                    log(f"[{provider}] Chi tiết sau khi xác nhận SetupIntent: {failure_detail}")
             if decline and provider == "pix" and not (
                 out.get("provider_redirect_url") or out.get("qr_image_png") or out.get("qr_data")
             ):
-                log("[pix] approval 后原始 PaymentMethod 被支付通道拒绝，交给外层更换代理、CPF 并重建完整链路")
+                log("[pix] PaymentMethod ban đầu bị kênh thanh toán từ chối sau approval; chuyển ra ngoài để đổi proxy, CPF và dựng lại toàn bộ luồng")
     out.update({
         "payment_method_types": ctx.get("payment_method_types") or methods,
         "processor_entity": processor,

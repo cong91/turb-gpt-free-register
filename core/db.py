@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import sqlite3
+import sys
 import threading
 import uuid
 from collections.abc import Iterator
@@ -19,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from core import app_state_db
+from core.personal_info_change_store import PersonalInfoChangeStore
+from core.twofa_persistence import TwofaPersistence, sanitize_cleanup
 from core.gmail_aliases import (
     MAX_GMAIL_DUAL_DOMAIN_VARIANTS,
     GmailAliasError,
@@ -75,6 +78,7 @@ _REQUIRED_SQLITE_TABLES = frozenset({
     "codex_accounts",
     "codex_agent_accounts",
     "storage_meta",
+    "twofa_security_cleanup_claims",
 })
 _TABLES = {
     "accounts": "accounts",
@@ -88,8 +92,10 @@ _TABLES = {
 _EMAIL_SOURCES = {"outlook": "outlook", "generic_api": "generic_api", "imap": "imap", "domain": "cloudflare_domain"}
 _LEGACY_TABLES = {"outlook": "outlook_pool", "generic_api": "generic_api_pool", "domain": "domain_email_pool"}
 _CODEX_EXPORT_STATE = _LEGACY_CODEX_EXPORT_STATE
-_PERSONAL_INFO_CHANGE_STATE_KEY = "personal_info_change_batches"
-_MAX_PERSONAL_INFO_CHANGE_BATCHES = 32
+_TWOFA_SECURITY_CLEANUP_STATUSES = frozenset({
+    "pending", "passkey_submitted", "passkeys_removed", "logout_submitted", "complete", "uncertain",
+})
+_TWOFA_SECURITY_CLEANUP_RESUMABLE = frozenset({"pending", "passkeys_removed"})
 _REGISTRATION_JOB_SEQUENCE_KEY = "registration_job_next_id"
 
 
@@ -194,7 +200,7 @@ def _read_legacy_sqlite_collection(collection: str) -> list[dict] | None:
                 return None
             return [dict(row) for row in legacy_conn.execute(f"SELECT * FROM {table}").fetchall()]
     except (OSError, sqlite3.Error, TypeError, ValueError) as exc:
-        logger.debug("读取旧 SQLite 集合失败: %s", exc, exc_info=True)
+        logger.debug("Không thể đọc tập dữ liệu SQLite cũ: %s", exc, exc_info=True)
         return None
 
 
@@ -254,6 +260,12 @@ def _ensure_sqlite() -> None:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS twofa_security_cleanup_claims (
+                account_id INTEGER PRIMARY KEY,
+                owner_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                claimed_at TEXT NOT NULL
+            );
         """)
         for table in ("accounts", "email_pool", "registration_jobs"):
             conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_status ON {table}(status, id DESC)")
@@ -267,6 +279,24 @@ def _ensure_sqlite() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_codex_accounts_created ON codex_accounts(created_at DESC)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_codex_agent_accounts_email ON codex_agent_accounts(email COLLATE NOCASE)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_codex_agent_accounts_updated ON codex_agent_accounts(updated_at DESC)")
+        # Backfill account identity and credential generations before taking snapshots.
+        conn.create_function("account_uuid", 0, lambda: uuid.uuid4().hex)
+        conn.create_function("account_credential_generation", 0, lambda: uuid.uuid4().hex)
+        conn.execute(
+            "UPDATE accounts SET payload=json_set(payload, '$.account_uuid', account_uuid()) "
+            "WHERE CASE WHEN json_valid(payload) THEN "
+            "CASE WHEN json_type(payload)='object' THEN "
+            "COALESCE(json_type(payload, '$.account_uuid'), '') <> 'text' OR "
+            "json_extract(payload, '$.account_uuid') = '' ELSE 0 END ELSE 0 END"
+        )
+        if canonical_path:
+            conn.execute(
+                "UPDATE accounts SET payload=json_set(payload, '$.credential_generation', account_credential_generation()) "
+                "WHERE CASE WHEN json_valid(payload) THEN "
+                "CASE WHEN json_type(payload)='object' THEN "
+                "COALESCE(json_type(payload, '$.credential_generation'), '') <> 'text' OR "
+                "json_extract(payload, '$.credential_generation') = '' ELSE 0 END ELSE 0 END"
+            )
         migration_done = canonical_path or conn.execute(
             "SELECT 1 FROM storage_meta WHERE key='legacy_import_completed' LIMIT 1"
         ).fetchone()
@@ -318,6 +348,8 @@ def _ensure_sqlite() -> None:
                     if table == "email_pool":
                         next_email_id += 1
                     row["id"] = rid
+                    if table == "accounts":
+                        _prepare_account_credential_generation(row, None)
                     conn.execute(
                         f"INSERT OR REPLACE INTO {table}(id,email,source,status,archived,created_at,updated_at,payload) VALUES(?,?,?,?,?,?,?,?)" if table == "email_pool" else
                         f"INSERT OR REPLACE INTO {table}(id,email,status,archived,created_at,updated_at,payload) VALUES(?,?,?,?,?,?,?)",
@@ -385,7 +417,7 @@ def _ensure_sqlite() -> None:
                     content = json.loads(path.read_text(encoding="utf-8"))
                     stat = path.stat()
                 except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
-                    logger.debug("无法迁移 Codex 凭证 %s：%s: %s", path, type(exc).__name__, exc)
+                    logger.debug("Không thể di chuyển thông tin xác thực Codex %s: %s: %s", path, type(exc).__name__, exc)
                     continue
                 filename = path.name
                 meta = dict(content)
@@ -407,7 +439,7 @@ def _ensure_sqlite() -> None:
                     content = json.loads(path.read_text(encoding="utf-8"))
                     stat = path.stat()
                 except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
-                    logger.debug("无法迁移 Codex Agent 凭证 %s：%s: %s", path, type(exc).__name__, exc)
+                    logger.debug("Không thể di chuyển thông tin xác thực Codex Agent %s: %s: %s", path, type(exc).__name__, exc)
                     continue
                 identity = content.get("agent_identity") if isinstance(content.get("agent_identity"), dict) else {}
                 email = str(content.get("email") or identity.get("email") or "").strip()
@@ -437,72 +469,104 @@ def _ensure_sqlite() -> None:
         _SQLITE_READY_PATH = active_path
 
 
-def _load_collection(collection: str) -> list[dict]:
-    _ensure_sqlite()
+def _load_collection(
+    collection: str, *, conn: sqlite3.Connection | None = None,
+) -> list[dict]:
+    if conn is None:
+        _ensure_sqlite()
+        with closing(_sqlite_conn()) as owned:
+            return _load_collection(collection, conn=owned)
     table = _TABLES[collection]
-    with closing(_sqlite_conn()) as conn, conn:
-        sql = f"SELECT payload FROM {table}"
-        params: tuple[str, ...] = ()
+    sql = f"SELECT payload FROM {table}"
+    params: tuple[str, ...] = ()
+    if table == "email_pool":
+        sql += " WHERE source=?"; params = (_EMAIL_SOURCES[collection],)
+    sql += " ORDER BY id"
+    return [json.loads(row["payload"]) for row in conn.execute(sql, params)]
+
+
+
+def _save_collection(
+    collection: str,
+    rows: list[dict],
+    *,
+    replace_existing: bool = True,
+    conn: sqlite3.Connection | None = None,
+) -> None:
+    if collection == "accounts":
+        _save_account_snapshot(rows, allow_delete=replace_existing, conn=conn)
+        return
+    if conn is not None:
+        _save_collection_conn(conn, collection, rows, replace_existing=replace_existing)
+        return
+    _ensure_sqlite()
+    with closing(_sqlite_conn()) as owned:
+        owned.execute("BEGIN IMMEDIATE")
+        try:
+            _save_collection_conn(owned, collection, rows, replace_existing=replace_existing)
+            owned.commit()
+        except Exception:
+            owned.rollback()
+            raise
+
+
+def _save_collection_conn(
+    conn: sqlite3.Connection,
+    collection: str,
+    rows: list[dict],
+    *,
+    replace_existing: bool = True,
+) -> None:
+    table = _TABLES[collection]
+    if replace_existing:
         if table == "email_pool":
-            sql += " WHERE source=?"; params = (_EMAIL_SOURCES[collection],)
-        sql += " ORDER BY id"
-        return [json.loads(row["payload"]) for row in conn.execute(sql, params)]
-
-
-def _save_collection(collection: str, rows: list[dict], *, replace_existing: bool = True) -> None:
-    _ensure_sqlite()
-    table = _TABLES[collection]
-    with closing(_sqlite_conn()) as conn, conn:
+            conn.execute("DELETE FROM email_pool WHERE source=?", (_EMAIL_SOURCES[collection],))
+        else:
+            conn.execute(f"DELETE FROM {table}")
+    for pos, raw in enumerate(rows, 1):
+        row = dict(raw)
+        rid = int(row.get("id") or pos)
+        row["id"] = rid
+        if table == "email_pool" and conn.execute("SELECT 1 FROM email_pool WHERE id=?", (rid,)).fetchone():
+            rid = int(conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM email_pool").fetchone()[0])
+            row["id"] = rid
+        values = (
+            rid,
+            str(row.get("email") or ""),
+            str(row.get("status") or ""),
+            int(bool(row.get("archived"))),
+            str(row.get("created_at") or row.get("imported_at") or ""),
+            str(row.get("updated_at") or ""),
+            json.dumps(row, ensure_ascii=False),
+        )
         if replace_existing:
             if table == "email_pool":
-                conn.execute("DELETE FROM email_pool WHERE source=?", (_EMAIL_SOURCES[collection],))
+                conn.execute(
+                    "INSERT INTO email_pool(id,email,source,status,archived,created_at,updated_at,payload) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (rid, str(row.get("email") or ""), _EMAIL_SOURCES[collection], *values[2:]),
+                )
             else:
-                conn.execute(f"DELETE FROM {table}")
-        for pos, raw in enumerate(rows, 1):
-            row = dict(raw)
-            rid = int(row.get("id") or pos)
-            row["id"] = rid
-            if table == "email_pool" and conn.execute("SELECT 1 FROM email_pool WHERE id=?", (rid,)).fetchone():
-                rid = int(conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM email_pool").fetchone()[0])
-                row["id"] = rid
-            values = (
-                rid,
-                str(row.get("email") or ""),
-                str(row.get("status") or ""),
-                int(bool(row.get("archived"))),
-                str(row.get("created_at") or row.get("imported_at") or ""),
-                str(row.get("updated_at") or ""),
-                json.dumps(row, ensure_ascii=False),
+                conn.execute(
+                    f"INSERT INTO {table}(id,email,status,archived,created_at,updated_at,payload) VALUES(?,?,?,?,?,?,?)",
+                    values,
+                )
+        elif table == "email_pool":
+            conn.execute(
+                "INSERT INTO email_pool(id,email,source,status,archived,created_at,updated_at,payload) "
+                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET email=excluded.email, "
+                "source=excluded.source, status=excluded.status, archived=excluded.archived, "
+                "created_at=excluded.created_at, updated_at=excluded.updated_at, payload=excluded.payload",
+                (rid, str(row.get("email") or ""), _EMAIL_SOURCES[collection], *values[2:]),
             )
-            if replace_existing:
-                if table == "email_pool":
-                    conn.execute(
-                        "INSERT INTO email_pool(id,email,source,status,archived,created_at,updated_at,payload) "
-                        "VALUES(?,?,?,?,?,?,?,?)",
-                        (rid, str(row.get("email") or ""), _EMAIL_SOURCES[collection], *values[2:]),
-                    )
-                else:
-                    conn.execute(
-                        f"INSERT INTO {table}(id,email,status,archived,created_at,updated_at,payload) VALUES(?,?,?,?,?,?,?)",
-                        values,
-                    )
-            else:
-                if table == "email_pool":
-                    conn.execute(
-                        "INSERT INTO email_pool(id,email,source,status,archived,created_at,updated_at,payload) "
-                        "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET email=excluded.email, "
-                        "source=excluded.source, status=excluded.status, archived=excluded.archived, "
-                        "created_at=excluded.created_at, updated_at=excluded.updated_at, payload=excluded.payload",
-                        (rid, str(row.get("email") or ""), _EMAIL_SOURCES[collection], *values[2:]),
-                    )
-                else:
-                    conn.execute(
-                        f"INSERT INTO {table}(id,email,status,archived,created_at,updated_at,payload) VALUES(?,?,?,?,?,?,?) "
-                        "ON CONFLICT(id) DO UPDATE SET email=excluded.email, status=excluded.status, "
-                        "archived=excluded.archived, created_at=excluded.created_at, "
-                        "updated_at=excluded.updated_at, payload=excluded.payload",
-                        values,
-                    )
+        else:
+            conn.execute(
+                f"INSERT INTO {table}(id,email,status,archived,created_at,updated_at,payload) VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET email=excluded.email, status=excluded.status, "
+                "archived=excluded.archived, created_at=excluded.created_at, "
+                "updated_at=excluded.updated_at, payload=excluded.payload",
+                values,
+            )
 
 
 def _query_collection(collection: str, *, status: str | None = None, archived: str | bool | None = None,
@@ -734,7 +798,7 @@ def _read_json(path: Path, default: Any) -> Any:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
-        logger.debug("读取 JSON 文件失败: %s", path, exc_info=True)
+        logger.debug("Không thể đọc tệp JSON: %s", path, exc_info=True)
         return default
 
 
@@ -754,6 +818,14 @@ def _write_json(path: Path, data: Any) -> None:
 def _next_id(items: list[dict]) -> int:
     ids = [int(item.get("id") or 0) for item in items]
     return (max(ids) if ids else 0) + 1
+
+
+def _next_account_id_hint(rows: list[dict]) -> int:
+    """Suggest the next bulk-import ID without consuming its write reservation."""
+    del rows  # The persisted high-water mark and claims are authoritative.
+    _ensure_sqlite()
+    with closing(_sqlite_conn()) as conn:
+        return _account_next_id(conn)
 
 
 def _next_registration_job_id(rows: list[dict]) -> int:
@@ -861,7 +933,7 @@ def _extract_registration_password(row: dict) -> str:
         try:
             extra = json.loads(extra_raw)
         except (TypeError, json.JSONDecodeError):
-            logger.debug("解析注册密码扩展字段失败", exc_info=True)
+            logger.debug("Không thể phân tích trường bổ sung của mật khẩu đăng ký", exc_info=True)
             extra = {}
         if not isinstance(extra, dict):
             extra = {}
@@ -977,10 +1049,10 @@ def _load_imap_emails() -> list[dict]:
     return _load_collection("imap")
 
 
-def _save_imap_emails(rows: list[dict]) -> None:
+def _save_imap_emails(rows: list[dict], *, conn: sqlite3.Connection | None = None) -> None:
     for row in rows:
         row["copy_line"] = _imap_email_line(row)
-    _save_collection("imap", rows)
+    _save_collection("imap", rows, conn=conn)
 
 
 def _sync_gmail_api_url_email_txt(rows: list[dict]) -> None:
@@ -1352,7 +1424,7 @@ def _run_debounced_static_viewer_refresh() -> None:
         _render_static_viewer(outlook_rows=outlook_rows, account_rows=account_rows)
     except (OSError, sqlite3.Error, TypeError, ValueError, KeyError, AttributeError) as exc:
         # 静态查看页只是旁路产物，失败不应影响主流程。
-        logger.exception("后台刷新 accounts_viewer.html 失败: %s", reason or "-", exc_info=exc)
+        logger.exception("Không thể làm mới accounts_viewer.html trong nền: %s", reason or "-", exc_info=exc)
 
 
 def _schedule_static_viewer_refresh(reason: str = "") -> None:
@@ -1375,18 +1447,18 @@ def _load_outlook_legacy_files() -> list[dict]:
     return rows if isinstance(rows, list) else []
 
 
-def _save_outlook(rows: list[dict]) -> None:
-    _save_collection("outlook", rows)
+def _save_outlook(rows: list[dict], *, conn: sqlite3.Connection | None = None) -> None:
+    _save_collection("outlook", rows, conn=conn)
 
 
 def _load_generic_api_emails() -> list[dict]:
     return _load_collection("generic_api")
 
 
-def _save_generic_api_emails(rows: list[dict]) -> None:
+def _save_generic_api_emails(rows: list[dict], *, conn: sqlite3.Connection | None = None) -> None:
     for row in rows:
         row["copy_line"] = _generic_api_email_line(row)
-    _save_collection("generic_api", rows)
+    _save_collection("generic_api", rows, conn=conn)
 
 
 def _load_gmail_api_url_emails() -> list[dict]:
@@ -1401,19 +1473,164 @@ def _save_gmail_api_url_emails(rows: list[dict]) -> None:
     _sync_gmail_api_url_email_txt(rows)
 
 
-def _load_accounts() -> list[dict]:
-    return _load_collection("accounts")
+class _AccountSnapshot(list):
+    """Rows and original payloads read together for optimistic bulk writes."""
+
+    def __init__(self, rows: list[dict]):
+        super().__init__(rows)
+        self.original = {int(row["id"]): json.dumps(row, ensure_ascii=False, sort_keys=True) for row in rows}
 
 
-def _save_accounts(rows: list[dict], *, allow_delete: bool = False) -> None:
-    for row in rows:
-        row["copy_line"] = _account_line(row)
-    _save_collection("accounts", rows, replace_existing=allow_delete)
-    persisted_rows = rows if allow_delete else _load_accounts()
-    _write_json(_ACCOUNTS_JSON, persisted_rows)
-    _sync_accounts_txt(persisted_rows)
-    _sync_tokens_txt(persisted_rows)
-    _schedule_static_viewer_refresh("save_accounts")
+def _load_accounts(*, conn: sqlite3.Connection | None = None) -> list[dict]:
+    return _AccountSnapshot(_load_collection("accounts", conn=conn))
+
+
+def _save_accounts(
+    rows: list[dict], *, allow_delete: bool = False, conn: sqlite3.Connection | None = None,
+) -> None:
+    _save_collection("accounts", rows, replace_existing=allow_delete, conn=conn)
+    if conn is not None:
+        return
+    _refresh_account_exports_after_bulk_write()
+
+
+def _refresh_account_exports_after_bulk_write(*, best_effort: bool = False) -> None:
+    try:
+        persisted_rows = _load_accounts()
+        _write_json(_ACCOUNTS_JSON, persisted_rows)
+        _sync_accounts_txt(persisted_rows)
+        _sync_tokens_txt(persisted_rows)
+        _schedule_static_viewer_refresh("save_accounts")
+    except Exception:
+        if not best_effort:
+            raise
+        logger.warning("账号导入已提交，但兼容导出文件刷新失败", exc_info=True)
+
+
+def _account_next_id(conn: sqlite3.Connection) -> int:
+    maximum = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM accounts").fetchone()[0])
+    claimed_max = int(conn.execute(
+        "SELECT COALESCE(MAX(account_id), 0) FROM twofa_security_cleanup_claims",
+    ).fetchone()[0])
+    stored = conn.execute("SELECT value FROM storage_meta WHERE key='account_next_id'").fetchone()
+    try:
+        next_id = max(maximum + 1, claimed_max + 1, int(stored[0]) if stored else 1)
+    except (TypeError, ValueError):
+        next_id = max(maximum + 1, claimed_max + 1)
+    return next_id
+
+
+def _reserve_account_ids_through(conn: sqlite3.Connection, last_id: int) -> None:
+    next_id = max(_account_next_id(conn), int(last_id) + 1)
+    conn.execute("INSERT INTO storage_meta(key,value) VALUES('account_next_id',?) "
+                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(next_id),))
+
+
+def _allocate_account_id(conn: sqlite3.Connection) -> int:
+    """Reserve a never-reused account id inside an existing write transaction."""
+    next_id = _account_next_id(conn)
+    _reserve_account_ids_through(conn, next_id)
+    return next_id
+
+
+def _save_account_snapshot(
+    rows: list[dict], *, allow_delete: bool, conn: sqlite3.Connection | None = None,
+) -> None:
+    """Reject stale bulk payloads rather than replacing another process's state."""
+    original = rows.original if isinstance(rows, _AccountSnapshot) else None
+    if allow_delete and original is None:
+        raise RuntimeError("account deletion requires an original snapshot")
+    if conn is None:
+        _ensure_sqlite()
+        with closing(_sqlite_conn()) as owned:
+            owned.execute("BEGIN IMMEDIATE")
+            try:
+                _save_account_snapshot_rows(owned, rows, original, allow_delete=allow_delete)
+                owned.commit()
+            except Exception:
+                owned.rollback()
+                raise
+        return
+    _save_account_snapshot_rows(conn, rows, original, allow_delete=allow_delete)
+
+
+def _save_account_snapshot_rows(
+    conn: sqlite3.Connection,
+    rows: list[dict],
+    original: dict[int, str] | None,
+    *,
+    allow_delete: bool,
+) -> None:
+    current = {
+        int(item["id"]): json.loads(item["payload"])
+        for item in conn.execute("SELECT id,payload FROM accounts")
+    }
+    incoming = {int(row.get("id") or 0): row for row in rows}
+    if len(incoming) != len(rows) or any(account_id <= 0 for account_id in incoming):
+        raise ValueError("account snapshot contains invalid or duplicate ids")
+
+    for account_id, row in incoming.items():
+        existing = current.get(account_id)
+        baseline = original.get(account_id) if original is not None else None
+        if existing is not None:
+            if baseline is None or json.dumps(existing, ensure_ascii=False, sort_keys=True) != baseline:
+                raise RuntimeError("account snapshot changed concurrently")
+        elif baseline is not None:
+            raise RuntimeError("account was deleted concurrently")
+        else:
+            email = str(row.get("email") or "").strip()
+            if (
+                not email
+                or conn.execute("SELECT 1 FROM accounts WHERE email=? COLLATE NOCASE", (email,)).fetchone()
+                or conn.execute("SELECT 1 FROM twofa_security_cleanup_claims WHERE account_id=?", (account_id,)).fetchone()
+                or account_id != _allocate_account_id(conn)
+            ):
+                raise RuntimeError("account identity changed concurrently")
+        if existing is not None:
+            sensitive = {
+                "account_uuid", "totp_secret", "twofa_status", "twofa_error", "twofa_generation",
+                "twofa_security_cleanup", "twofa_change_in_flight", "twofa_change_owner_hash",
+                "twofa_change_purpose", "twofa_change_credential_generation", "twofa_cleanup_claim_hash",
+                "twofa_cleanup_credential_generation", "credential_generation",
+                "twofa_activation_not_submitted", "token_generation", "access_token",
+                "token_expired", "token_expires_at",
+            }
+            claimed = (
+                "twofa_change_in_flight" in existing
+                or "twofa_cleanup_claim_hash" in existing
+                or conn.execute(
+                    "SELECT 1 FROM twofa_security_cleanup_claims WHERE account_id=?", (account_id,),
+                ).fetchone()
+            )
+            if (claimed or existing.get("twofa_generation") is not None) and any(
+                row.get(key) != existing.get(key) or (key in row) != (key in existing)
+                for key in sensitive
+            ):
+                raise RuntimeError("account security state requires an owned update")
+            if claimed and str(row.get("email") or "").strip().casefold() != str(existing.get("email") or "").strip().casefold():
+                raise RuntimeError("account identity is owned by a security operation")
+            if row == existing:
+                continue
+        _persist_account_row(conn, dict(row), account_id, schedule_refresh=False)
+
+    if allow_delete:
+        if original:
+            _reserve_account_ids_through(conn, max(original))
+        for account_id, baseline in original.items():
+            if account_id in incoming:
+                continue
+            existing = current.get(account_id)
+            if (
+                existing is None
+                or json.dumps(existing, ensure_ascii=False, sort_keys=True) != baseline
+                or "twofa_change_in_flight" in existing
+                or "twofa_cleanup_claim_hash" in existing
+                or conn.execute(
+                    "SELECT 1 FROM twofa_security_cleanup_claims WHERE account_id=?", (account_id,),
+                ).fetchone()
+            ):
+                raise RuntimeError("account deletion conflicts with security state")
+            conn.execute("DELETE FROM accounts WHERE id=?", (account_id,))
 
 
 def _mutate_account_row(
@@ -1421,37 +1638,81 @@ def _mutate_account_row(
     acc_id: int | None = None,
     email: str | None = None,
     mutator: Any,
+    connection_mutator: bool = False,
 ) -> bool:
     """Mutate one account payload and persist it without rewriting the collection."""
     _ensure_sqlite()
     target_id = int(acc_id) if acc_id is not None else None
     target_email = str(email or "").strip().lower()
     with closing(_sqlite_conn()) as conn:
-        if target_id is not None:
-            stored = conn.execute(
-                "SELECT id, payload FROM accounts WHERE id=? LIMIT 1", (target_id,)
-            ).fetchone()
-        elif target_email:
-            stored = conn.execute(
-                "SELECT id, payload FROM accounts WHERE email = ? COLLATE NOCASE LIMIT 1",
-                (target_email,),
-            ).fetchone()
-        else:
-            return False
-        if stored is None:
-            return False
-        row = json.loads(stored["payload"])
-        if not isinstance(row, dict):
-            return False
-        if mutator(row) is False:
-            return False
-        _persist_account_row(conn, row, int(stored["id"]))
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if target_id is not None:
+                stored = conn.execute(
+                    "SELECT id, payload FROM accounts WHERE id=? LIMIT 1", (target_id,)
+                ).fetchone()
+            elif target_email:
+                stored = conn.execute(
+                    "SELECT id, payload FROM accounts WHERE email = ? COLLATE NOCASE LIMIT 1",
+                    (target_email,),
+                ).fetchone()
+            else:
+                conn.rollback()
+                return False
+            if stored is None:
+                conn.rollback()
+                return False
+            row = json.loads(stored["payload"])
+            if not isinstance(row, dict):
+                conn.rollback()
+                return False
+            changed = mutator(row, conn) if connection_mutator else mutator(row)
+            if changed is False:
+                conn.rollback()
+                return False
+            _persist_account_row(conn, row, int(stored["id"]))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
     return True
 
 
-def _persist_account_row(conn: sqlite3.Connection, row: dict, row_id: int | None = None) -> int:
-    """Write one account row and its indexed columns to SQLite."""
+def _prepare_account_credential_generation(row: dict, stored: dict | None) -> None:
+    """Advance a random revision when either persisted password view changes."""
+    if stored is None:
+        generation = row.get("credential_generation")
+        if not isinstance(generation, str) or not generation:
+            row["credential_generation"] = uuid.uuid4().hex
+        return
+    generation = stored.get("credential_generation")
+    if (
+        not isinstance(generation, str) or not generation
+        or _registration_password(stored) != _registration_password(row)
+        or _extract_registration_password(stored) != _extract_registration_password(row)
+    ):
+        generation = uuid.uuid4().hex
+    row["credential_generation"] = generation
+
+
+def _persist_account_row(
+    conn: sqlite3.Connection, row: dict, row_id: int | None = None, *,
+    allow_credential_change: bool = False, schedule_refresh: bool = True,
+) -> int:
+    """Write one account row and its indexed columns in the caller's transaction."""
     account_id = int(row_id if row_id is not None else row.get("id") or 0)
+    stored = conn.execute("SELECT payload FROM accounts WHERE id=?", (account_id,)).fetchone()
+    previous = json.loads(stored["payload"]) if stored is not None else None
+    if previous is not None and not isinstance(previous, dict):
+        raise ValueError("invalid account payload")
+    if previous is not None and isinstance(previous.get("account_uuid"), str) and previous["account_uuid"]:
+        row["account_uuid"] = previous["account_uuid"]
+    elif not isinstance(row.get("account_uuid"), str) or not row.get("account_uuid"):
+        row["account_uuid"] = uuid.uuid4().hex
+    if not allow_credential_change:
+        _prepare_account_credential_generation(row, previous)
+    elif not isinstance(row.get("credential_generation"), str) or not row["credential_generation"]:
+        _prepare_account_credential_generation(row, previous)
     row["id"] = account_id
     row["updated_at"] = _now()
     row["copy_line"] = _account_line(row)
@@ -1469,7 +1730,8 @@ def _persist_account_row(conn: sqlite3.Connection, row: dict, row_id: int | None
             json.dumps(row, ensure_ascii=False),
         ),
     )
-    _schedule_static_viewer_refresh("account_row")
+    if schedule_refresh:
+        _schedule_static_viewer_refresh("account_row")
     return account_id
 
 
@@ -1491,35 +1753,43 @@ def _mutate_email_pool_row(
         conditions.append("status=?")
         params.append(status)
     with closing(_sqlite_conn()) as conn:
-        stored = conn.execute(
-            "SELECT id, email, status, archived, created_at, updated_at, payload "
-            f"FROM email_pool WHERE {' AND '.join(conditions)} ORDER BY id LIMIT 1",
-            params,
-        ).fetchone()
-        if stored is None:
-            return None
-        row = json.loads(stored["payload"])
-        if not isinstance(row, dict) or mutator(row) is False:
-            return None
-        row["id"] = int(stored["id"])
-        row["updated_at"] = _now()
-        if source == "outlook":
-            row["copy_line"] = _outlook_line(row)
-        elif source == "generic_api":
-            row["copy_line"] = _generic_api_email_line(row)
-        elif source == "imap":
-            row["copy_line"] = _imap_email_line(row)
-        conn.execute(
-            "UPDATE email_pool SET email=?, status=?, archived=?, updated_at=?, payload=? WHERE id=?",
-            (
-                str(row.get("email") or stored["email"] or ""),
-                str(row.get("status") or stored["status"] or ""),
-                int(bool(row.get("archived"))),
-                str(row["updated_at"]),
-                json.dumps(row, ensure_ascii=False),
-                int(stored["id"]),
-            ),
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            stored = conn.execute(
+                "SELECT id, email, status, archived, created_at, updated_at, payload "
+                f"FROM email_pool WHERE {' AND '.join(conditions)} ORDER BY id LIMIT 1",
+                params,
+            ).fetchone()
+            if stored is None:
+                conn.rollback()
+                return None
+            row = json.loads(stored["payload"])
+            if not isinstance(row, dict) or mutator(row) is False:
+                conn.rollback()
+                return None
+            row["id"] = int(stored["id"])
+            row["updated_at"] = _now()
+            if source == "outlook":
+                row["copy_line"] = _outlook_line(row)
+            elif source == "generic_api":
+                row["copy_line"] = _generic_api_email_line(row)
+            elif source == "imap":
+                row["copy_line"] = _imap_email_line(row)
+            conn.execute(
+                "UPDATE email_pool SET email=?, status=?, archived=?, updated_at=?, payload=? WHERE id=?",
+                (
+                    str(row.get("email") or stored["email"] or ""),
+                    str(row.get("status") or stored["status"] or ""),
+                    int(bool(row.get("archived"))),
+                    str(row["updated_at"]),
+                    json.dumps(row, ensure_ascii=False),
+                    int(stored["id"]),
+                ),
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
     return row
 
 
@@ -2006,13 +2276,20 @@ def insert_account(
             else str((extra or {}).get("registration_password") or "")
         )
         with closing(_sqlite_conn()) as conn:
-            stored = conn.execute(
-                "SELECT id, payload FROM accounts WHERE email = ? COLLATE NOCASE LIMIT 1", (email,)
-            ).fetchone()
-            if stored is None:
-                row = {"id": int(conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM accounts").fetchone()[0]), "email": email, "created_at": _now()}
+            conn.execute("BEGIN IMMEDIATE")
+            matches = conn.execute(
+                "SELECT id, payload FROM accounts WHERE email = ? COLLATE NOCASE ORDER BY id LIMIT 2", (email,)
+            ).fetchall()
+            if len(matches) > 1:
+                raise RuntimeError("account email is ambiguous")
+            if not matches:
+                row = {"id": _allocate_account_id(conn), "email": email, "created_at": _now()}
             else:
-                row = json.loads(stored["payload"])
+                row = json.loads(matches[0]["payload"])
+                if (row.get("twofa_generation") is not None or "twofa_change_in_flight" in row
+                    or "twofa_cleanup_claim_hash" in row
+                    or conn.execute("SELECT 1 FROM twofa_security_cleanup_claims WHERE account_id=?", (int(row["id"]),)).fetchone()):
+                    raise RuntimeError("account security state requires an owned update")
             row_id = int(row["id"])
             row.update({
                 "email": email,
@@ -2063,56 +2340,128 @@ def insert_account(
                 )
             row["copy_line"] = _account_line(row)
             _persist_account_row(conn, row, row_id)
+            conn.commit()
             return row_id
 
 
-def update_account_2fa(
-    acc_id: int | None = None,
-    email: str | None = None,
-    *,
-    status: str,
-    totp_secret: str | None = None,
-    error: str | None = None,
-    registration_password: str | None = None,
-) -> bool:
-    """原子更新账号 2FA 字段，可同步保存本次验证使用的密码。"""
-    with _LOCK:
-        def mutate(row: dict) -> None:
-            row.update({
-                "totp_secret": str(totp_secret or "") or None,
-                "twofa_status": str(status or "failed").strip() or "failed",
-                "twofa_error": str(error or "").strip() or None,
-            })
-            if registration_password is not None:
-                row["registration_password"] = str(registration_password or "")
-            if row["twofa_status"] == "active":
-                # 2FA 生效即视为账号回到使用中；status="failed" 的回写不得复活 archived 行。
-                row["archived"] = False
-                row["archived_at"] = None
+_twofa_store = TwofaPersistence(sys.modules[__name__])
+claim_twofa_change = _twofa_store.claim_twofa_change
+begin_twofa_change = _twofa_store.begin_twofa_change
+release_twofa_change = _twofa_store.release_twofa_change
+finish_twofa_setup = _twofa_store.finish_twofa_setup
+finalize_twofa_setup = _twofa_store.finalize_twofa_setup
+update_twofa_setup_metadata = _twofa_store.update_twofa_setup_metadata
+update_account_2fa = _twofa_store.update_account_2fa
+claim_twofa_security_cleanup = _twofa_store.claim_twofa_security_cleanup
+release_twofa_security_cleanup_claim = _twofa_store.release_twofa_security_cleanup_claim
+has_twofa_security_cleanup_claim = _twofa_store.has_twofa_security_cleanup_claim
+owns_twofa_security_cleanup_claim = _twofa_store.owns_twofa_security_cleanup_claim
+update_twofa_security_cleanup = _twofa_store.update_twofa_security_cleanup
+save_twofa_cleanup_access_token = _twofa_store.save_twofa_cleanup_access_token
+complete_twofa_security_cleanup = _twofa_store.complete_twofa_security_cleanup
 
-        return _mutate_account_row(
-            acc_id=acc_id,
-            email=email,
-            mutator=mutate,
-        )
+
+def _sanitize_twofa_security_cleanup(raw: object, *, history: bool = False) -> dict | None:
+    return sanitize_cleanup(raw, history=history, now=_now())
+
+
+_TOKEN_GENERATION_UNSET = object()
+
+
+def _token_snapshot_matches(row: dict, conn: sqlite3.Connection, *, expected_email: str | None,
+                            expected_token_generation: object) -> bool:
+    cleanup = row.get("twofa_security_cleanup")
+    return bool(
+        expected_email and str(row.get("email") or "").strip().casefold() == str(expected_email).strip().casefold()
+        and expected_token_generation is not _TOKEN_GENERATION_UNSET
+        and row.get("token_generation") == expected_token_generation
+        and "twofa_change_in_flight" not in row and "twofa_cleanup_claim_hash" not in row
+        and not conn.execute("SELECT 1 FROM twofa_security_cleanup_claims WHERE account_id=?", (int(row["id"]),)).fetchone()
+        and ("twofa_security_cleanup" not in row or (isinstance(cleanup, dict)
+             and cleanup.get("status") == "complete" and cleanup.get("passkeys_removed") is True
+             and cleanup.get("logout_all_confirmed") is True and cleanup.get("access_token_saved") is True))
+    )
+
+
+def get_account_token_snapshot(acc_id: int, *, expected_email: str) -> dict | None:
+    """Read a token epoch and identity before a token-producing operation."""
+    _ensure_sqlite()
+    with closing(_sqlite_conn()) as conn:
+        conn.execute("BEGIN")
+        stored = conn.execute("SELECT payload FROM accounts WHERE id=?", (int(acc_id),)).fetchone()
+        row = json.loads(stored["payload"]) if stored is not None else None
+        if not isinstance(row, dict) or not _token_snapshot_matches(
+            row, conn, expected_email=expected_email, expected_token_generation=row.get("token_generation")
+        ):
+            return None
+        return {"account_id": int(acc_id), "email": row.get("email"),
+                "token_generation": row.get("token_generation"), "access_token": row.get("access_token") or ""}
 
 
 def update_account_access_token(
-    acc_id: int | None = None,
-    email: str | None = None,
-    *,
-    access_token: str,
+    acc_id: int | None = None, email: str | None = None, *, access_token: str,
+    expected_email: str, expected_token_generation: str | None,
 ) -> bool:
-    """Atomically replace an account access token and synchronize exports."""
+    """Replace a token only if its pre-operation identity and epoch still match."""
     token = str(access_token or "").strip()
     if not token:
         return False
+    def mutate(row: dict, conn: sqlite3.Connection) -> bool:
+        if not _token_snapshot_matches(row, conn, expected_email=expected_email,
+                                       expected_token_generation=expected_token_generation):
+            return False
+        row.update({"access_token": token, "token_expired": False, "token_expires_at": None,
+                    "token_generation": uuid.uuid4().hex})
+        return True
     with _LOCK:
-        return _mutate_account_row(
-            acc_id=acc_id,
-            email=email,
-            mutator=lambda row: row.update({"access_token": token}),
-        )
+        saved = _mutate_account_row(acc_id=acc_id, email=email, mutator=mutate, connection_mutator=True)
+    if saved:
+        _sync_account_exports_after_row_update()
+    return saved
+
+
+def clear_account_access_token_if_matches(acc_id: int, *, expected_access_token: str) -> bool:
+    """Clear a revoked access token only when it is still the expected token."""
+    expected = str(expected_access_token or "").strip()
+    if not expected:
+        return False
+    _ensure_sqlite()
+    target_id = int(acc_id)
+    with _LOCK, closing(_sqlite_conn()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            stored = conn.execute(
+                "SELECT payload FROM accounts WHERE id=? LIMIT 1", (target_id,)
+            ).fetchone()
+            if stored is None:
+                conn.rollback()
+                return False
+            row = json.loads(stored["payload"])
+            if not isinstance(row, dict) or str(row.get("access_token") or "").strip() != expected:
+                conn.rollback()
+                return False
+            row["access_token"] = ""
+            row["token_expired"] = True
+            row["token_expires_at"] = None
+            _persist_account_row(conn, row, target_id)
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    _sync_account_exports_after_row_update()
+    return True
+
+
+def _sync_account_exports_after_row_update() -> None:
+    """Refresh JSON/TXT/viewer artifacts after a direct SQLite account update."""
+    try:
+        rows = _load_accounts()
+        _write_json(_ACCOUNTS_JSON, rows)
+        _sync_accounts_txt(rows)
+        _sync_tokens_txt(rows)
+        _schedule_static_viewer_refresh("account_row_security_cleanup")
+    except Exception:
+        logger.debug("account export refresh after security cleanup failed", exc_info=True)
 
 
 def update_account_password(
@@ -2138,7 +2487,7 @@ def update_account_password(
             try:
                 extra = json.loads(extra_raw) if isinstance(extra_raw, str) and extra_raw.strip() else {}
             except (TypeError, json.JSONDecodeError):
-                logger.debug("解析扩展字段失败", exc_info=True)
+                logger.debug("Không thể phân tích trường bổ sung", exc_info=True)
                 extra = {}
             if not isinstance(extra, dict):
                 extra = {}
@@ -2186,17 +2535,19 @@ def update_account_login_credentials(
 ) -> bool:
     """Persist credentials supplied for a tokenless account without replacing its other data."""
     target_id = int(acc_id)
+    def mutate(row: dict, conn: sqlite3.Connection) -> bool:
+        secret = str(totp_secret or "").strip()
+        current = str(row.get("totp_secret") or "").strip()
+        if (not secret or row.get("twofa_generation") is not None or "twofa_change_in_flight" in row
+            or "twofa_cleanup_claim_hash" in row or "twofa_security_cleanup" in row
+            or (current and current != secret)
+            or conn.execute("SELECT 1 FROM twofa_security_cleanup_claims WHERE account_id=?", (target_id,)).fetchone()):
+            return False
+        row.update({"registration_password": str(password or ""), "totp_secret": secret,
+                    "twofa_status": "active", "twofa_error": None, "codex_login_mode": "credentials"})
+        return True
     with _LOCK:
-        return _mutate_account_row(
-            acc_id=target_id,
-            mutator=lambda row: row.update({
-                "registration_password": str(password or ""),
-                "totp_secret": str(totp_secret or "") or None,
-                "twofa_status": "active",
-                "twofa_error": None,
-                "codex_login_mode": "credentials",
-            }),
-        )
+        return _mutate_account_row(acc_id=target_id, mutator=mutate, connection_mutator=True)
 
 
 
@@ -2449,11 +2800,21 @@ def recover_interrupted_plan_checks() -> dict:
         return {"recovered": recovered, "requeueable": requeueable}
 
 
-def update_account_plan_check(acc_id: int | None = None, email: str | None = None, result: dict | None = None) -> bool:
-    """更新账号套餐/Plus 试用资格查询结果。"""
+def update_account_plan_check(acc_id: int | None = None, email: str | None = None, result: dict | None = None, *,
+                              expected_email: str | None = None,
+                              expected_token_generation: object = _TOKEN_GENERATION_UNSET,
+                              token_metadata_saved: list[bool] | None = None) -> bool:
+    """更新套餐结果；token_metadata_saved 在提交后报告 token 元数据是否通过 CAS。"""
     result = result or {}
+    stored_result = {k: v for k, v in result.items() if k not in {"token_expired", "token_expires_at"}}
+    token_matches = False
+    if token_metadata_saved is not None:
+        token_metadata_saved[:] = [False]
     with _LOCK:
-        def mutate(row: dict) -> None:
+        def mutate(row: dict, conn: sqlite3.Connection) -> bool:
+            nonlocal token_matches
+            if expected_email and str(row.get("email") or "").strip().casefold() != str(expected_email).strip().casefold():
+                return False
             now = _now()
             ok = bool(result.get("ok"))
             row["plan_check_status"] = "success" if ok else "failed"
@@ -2511,7 +2872,7 @@ def update_account_plan_check(acc_id: int | None = None, email: str | None = Non
                 row["plus_trial_duration_period"] = result.get("plus_trial_duration_period")
                 row["eligible_offer_ids"] = result.get("eligible_offer_ids") or []
                 row["plan_last_success_at"] = result.get("checked_at") or now
-                row["plan_last_success_result_json"] = json.dumps(result, ensure_ascii=False)
+                row["plan_last_success_result_json"] = json.dumps(stored_result, ensure_ascii=False)
 
                 if (
                     str(result.get("current_plan_type") or "").strip().lower() == "free"
@@ -2529,11 +2890,19 @@ def update_account_plan_check(acc_id: int | None = None, email: str | None = Non
             row["plan_check_network_route"] = result.get("network_route")
             row["plan_check_proxy_used"] = result.get("proxy_used")
             row["plan_check_proxy_fallback_reason"] = result.get("proxy_fallback_reason")
-            row["token_expired"] = result.get("token_expired")
-            row["token_expires_at"] = result.get("token_expires_at")
-            row["plan_check_result_json"] = json.dumps(result, ensure_ascii=False)
+            token_matches = _token_snapshot_matches(
+                row, conn, expected_email=expected_email, expected_token_generation=expected_token_generation,
+            )
+            if token_matches:
+                row["token_expired"] = result.get("token_expired")
+                row["token_expires_at"] = result.get("token_expires_at")
+            row["plan_check_result_json"] = json.dumps(stored_result, ensure_ascii=False)
+            return True
 
-        return _mutate_account_row(acc_id=acc_id, email=email, mutator=mutate)
+        saved = _mutate_account_row(acc_id=acc_id, email=email, mutator=mutate, connection_mutator=True)
+    if token_metadata_saved is not None:
+        token_metadata_saved[0] = saved and token_matches
+    return saved
 
 
 def claim_account_extract(acc_id: int, trigger: str = "manual", link_type: str = "pix") -> bool:
@@ -3241,116 +3610,37 @@ def get_account_by_email(email: str) -> dict | None:
         return _decorate_account(row) if isinstance(row, dict) else None
 
 
+def _personal_info_change_store() -> PersonalInfoChangeStore:
+    return PersonalInfoChangeStore(
+        connect=_sqlite_conn,
+        ensure_sqlite=_ensure_sqlite,
+        decorate_account=_decorate_account,
+        account_line=account_line,
+        now=_now,
+        lock=_LOCK,
+    )
+
+
 def save_personal_info_change_batch(
     batch_id: str,
     mode: str,
     results: list[dict],
 ) -> dict:
-    """Persist one personal-information run for later display and export."""
-    normalized_id = str(batch_id or "").strip()
-    normalized_mode = str(mode or "").strip().lower()
-    if not normalized_id:
-        raise ValueError("personal information batch_id is required")
-    if normalized_mode not in {"email", "twofa", "password"}:
-        raise ValueError("personal information mode is invalid")
-
-    safe_results: list[dict] = []
-    for raw in results if isinstance(results, list) else []:
-        if not isinstance(raw, dict):
-            continue
-        account_id = None
-        try:
-            candidate_id = int(raw.get("account_id"))
-            if candidate_id > 0:
-                account_id = candidate_id
-        except (TypeError, ValueError):
-            pass
-        entry = {
-            "account_id": account_id,
-            "email": str(raw.get("email") or "").strip(),
-            "old_email": str(raw.get("old_email") or "").strip(),
-            "new_email": str(raw.get("new_email") or "").strip(),
-            "change_status": str(raw.get("change_status") or "failed").strip(),
-            "error": str(raw.get("error") or "").strip()[:500],
-            "warning": str(raw.get("warning") or "").strip()[:500],
-        }
-        codex = raw.get("codex")
-        if isinstance(codex, dict):
-            codex_status = str(codex.get("status") or "").strip().lower()
-            if codex_status in {"success", "receipt", "failed", "skipped"}:
-                entry["codex"] = {
-                    "status": codex_status,
-                    "ok": bool(codex.get("ok")) and codex_status in {"success", "receipt"},
-                    "credential_saved": bool(codex.get("credential_saved")),
-                    "reason": str(codex.get("reason") or "").strip()[:300],
-                }
-        safe_results.append(entry)
-
-    batch = {
-        "batch_id": normalized_id,
-        "mode": normalized_mode,
-        "created_at": _now(),
-        "results": safe_results,
-        "exportable_count": sum(
-            1 for item in safe_results
-            if item["change_status"] == "success" and item["account_id"] is not None
-        ),
-    }
-    with _LOCK:
-        state = app_state_db.get_named_document(_PERSONAL_INFO_CHANGE_STATE_KEY, {})
-        if not isinstance(state, dict):
-            state = {}
-        batches = state.get("batches")
-        if not isinstance(batches, dict):
-            batches = {}
-        batches[normalized_id] = batch
-        if len(batches) > _MAX_PERSONAL_INFO_CHANGE_BATCHES:
-            ordered_ids = sorted(
-                batches,
-                key=lambda value: str((batches[value] or {}).get("created_at") or ""),
-                reverse=True,
-            )
-            batches = {value: batches[value] for value in ordered_ids[:_MAX_PERSONAL_INFO_CHANGE_BATCHES]}
-        state = {"latest_batch_id": normalized_id, "batches": batches}
-        app_state_db.set_named_document(_PERSONAL_INFO_CHANGE_STATE_KEY, state)
-    return batch
+    return _personal_info_change_store().save_batch(batch_id, mode, results)
 
 
 def get_personal_info_change_batch(batch_id: str | None = None) -> dict | None:
-    """Return a persisted personal-information batch, defaulting to the latest."""
-    requested_id = str(batch_id or "").strip()
-    with _LOCK:
-        state = app_state_db.get_named_document(_PERSONAL_INFO_CHANGE_STATE_KEY, {})
-        if not isinstance(state, dict):
-            return None
-        batches = state.get("batches")
-        if not isinstance(batches, dict):
-            return None
-        selected_id = requested_id or str(state.get("latest_batch_id") or "").strip()
-        batch = batches.get(selected_id)
-        return dict(batch) if isinstance(batch, dict) else None
+    return _personal_info_change_store().get_batch(batch_id)
 
 
 def get_personal_info_change_export_rows(batch_id: str | None = None) -> list[dict]:
-    """Resolve successful account rows for a persisted personal-information batch."""
-    batch = get_personal_info_change_batch(batch_id)
-    if not batch:
-        return []
-    rows: list[dict] = []
-    for result in batch.get("results") or []:
-        if not isinstance(result, dict) or result.get("change_status") != "success":
-            continue
-        account_id = result.get("account_id")
-        if account_id is None:
-            continue
-        try:
-            account_id = int(account_id)
-        except (TypeError, ValueError):
-            continue
-        row = get_account(account_id)
-        if row is not None:
-            rows.append(row)
-    return rows
+    return _personal_info_change_store().get_export_rows(batch_id)
+
+
+def get_personal_info_change_export_snapshot(
+    batch_id: str | None = None, *, expected_revision: str | None = None,
+) -> tuple[int, str] | None:
+    return _personal_info_change_store().export_snapshot(batch_id, expected_revision=expected_revision)
 
 
 def update_account_email(old_email: str, new_email: str) -> bool:
@@ -3400,13 +3690,26 @@ def update_account_note(acc_id: int, note: str) -> bool:
         return True
 
 
-def update_account_liveness(acc_id: int, result: dict | None = None) -> bool:
-    """写回账号查活结果；成功时同步刷新最新 access_token 和账号基础信息。"""
+def update_account_liveness(acc_id: int, result: dict | None = None, *, expected_email: str | None = None,
+                            expected_token_generation: object = _TOKEN_GENERATION_UNSET) -> bool:
+    """写回账号查活结果；仅在 token 快照匹配时刷新凭证。"""
     result = result or {}
+    token_rejected = False
     with _LOCK:
-        def mutate(row: dict) -> None:
+        def mutate(row: dict, conn: sqlite3.Connection) -> bool:
+            nonlocal token_rejected
+            if not expected_email or str(row.get("email") or "").strip().casefold() != str(expected_email).strip().casefold():
+                return False
             now = _now()
             ok = bool(result.get("ok"))
+            token = str(result.get("access_token") or "").strip()
+            if ok and token and not _token_snapshot_matches(
+                row, conn, expected_email=expected_email, expected_token_generation=expected_token_generation
+            ):
+                row.update({"live_check_status": "failed", "live_check_ok": False,
+                            "live_checked_at": now, "live_check_error": "Token state changed; retry liveness check"})
+                token_rejected = True
+                return True
             status = str(result.get("status") or ("live" if ok else "failed"))
             row["live_check_status"] = status
             row["live_check_ok"] = ok
@@ -3420,6 +3723,9 @@ def update_account_liveness(acc_id: int, result: dict | None = None) -> bool:
                 token = str(result.get("access_token") or "").strip()
                 if token:
                     row["access_token"] = token
+                    row["token_generation"] = uuid.uuid4().hex
+                    row["token_expired"] = False
+                    row["token_expires_at"] = None
                 session = result.get("session") or {}
                 user = session.get("user") or {}
                 account = session.get("account") or {}
@@ -3436,14 +3742,21 @@ def update_account_liveness(acc_id: int, result: dict | None = None) -> bool:
                 if result.get("fingerprint"):
                     row["live_check_fingerprint"] = result.get("fingerprint")
                 row["live_check_error"] = None
+            return True
 
-        return _mutate_account_row(acc_id=acc_id, mutator=mutate)
+        saved = _mutate_account_row(acc_id=acc_id, mutator=mutate, connection_mutator=True)
+    return saved and not token_rejected
 
 
 def claim_account_totp_setup(acc_id: int, trigger: str = "manual") -> bool:
     """原子占用账号 2FA 设置任务；已有未超时任务时返回 False。"""
     with _LOCK:
-        def mutate(row: dict) -> bool:
+        def mutate(row: dict, conn: sqlite3.Connection) -> bool:
+            if (row.get("twofa_generation") is not None or "twofa_change_in_flight" in row
+                or "twofa_cleanup_claim_hash" in row or "twofa_security_cleanup" in row
+                or str(row.get("totp_secret") or "").strip()
+                or conn.execute("SELECT 1 FROM twofa_security_cleanup_claims WHERE account_id=?", (int(acc_id),)).fetchone()):
+                return False
             current_status = row.get("totp_setup_status")
             if current_status in {"queued", "running"}:
                 try:
@@ -3466,7 +3779,7 @@ def claim_account_totp_setup(acc_id: int, trigger: str = "manual") -> bool:
             })
             return True
 
-        return _mutate_account_row(acc_id=acc_id, mutator=mutate)
+        return _mutate_account_row(acc_id=acc_id, mutator=mutate, connection_mutator=True)
 
 
 def mark_account_totp_setup_running(acc_id: int) -> bool:
@@ -3489,7 +3802,13 @@ def update_account_totp_secret(acc_id: int, result: dict | None = None) -> bool:
     """更新账号 2FA/TOTP 设置结果。"""
     result = result or {}
     with _LOCK:
-        def mutate(row: dict) -> None:
+        def mutate(row: dict, conn: sqlite3.Connection) -> bool:
+            if (row.get("twofa_generation") is not None or "twofa_change_in_flight" in row
+                or "twofa_cleanup_claim_hash" in row or "twofa_security_cleanup" in row
+                or str(row.get("totp_secret") or "").strip()
+                or row.get("totp_setup_status") not in {"queued", "running"}
+                or conn.execute("SELECT 1 FROM twofa_security_cleanup_claims WHERE account_id=?", (int(acc_id),)).fetchone()):
+                return False
             status = str(result.get("status") or ("success" if result.get("ok") else "failed"))
             ok = bool(result.get("ok")) and status == "success"
             row["totp_setup_status"] = status
@@ -3503,8 +3822,9 @@ def update_account_totp_secret(acc_id: int, result: dict | None = None) -> bool:
                 row["totp_secret"] = secret
             if result.get("message") is not None:
                 row["totp_setup_message"] = result.get("message")
+            return True
 
-        return _mutate_account_row(acc_id=acc_id, mutator=mutate)
+        return _mutate_account_row(acc_id=acc_id, mutator=mutate, connection_mutator=True)
 
 
 def recover_interrupted_totp_setups() -> int:
@@ -3780,7 +4100,10 @@ def delete_account(acc_id: int | None = None, email: str | None = None) -> bool:
             new_rows.append(row)
         if not deleted:
             return False
-        _save_accounts(new_rows, allow_delete=True)
+        snapshot = _AccountSnapshot([])
+        snapshot.extend(new_rows)
+        snapshot.original = rows.original
+        _save_accounts(snapshot, allow_delete=True)
         if deleted_ids:
             _ensure_sqlite()
             with closing(_sqlite_conn()) as conn:
@@ -3817,7 +4140,10 @@ def delete_accounts(account_ids: list[int] | None = None, emails: list[str] | No
         for item in email_set - seen_emails:
             skipped.append({"email": item, "reason": "账号不存在"})
         if deleted:
-            _save_accounts(new_rows, allow_delete=True)
+            snapshot = _AccountSnapshot([])
+            snapshot.extend(new_rows)
+            snapshot.original = rows.original
+            _save_accounts(snapshot, allow_delete=True)
             _ensure_sqlite()
             with closing(_sqlite_conn()) as conn:
                 conn.executemany("DELETE FROM codex_agent_accounts WHERE account_id=?", [(x["id"],) for x in deleted])
@@ -3865,224 +4191,73 @@ def import_outlook_accounts(records: list[dict]) -> tuple[int, int]:
 
 
 def import_registered_email_accounts(records: list[dict], source: str | None) -> tuple[int, int]:
-    """
-    把邮箱素材直接导入为“已注册成功账号”，用于跳过注册、直接在账号页补跑 Codex 授权。
+    """Import mailbox material as already-registered accounts atomically."""
+    from core.registered_email_import import import_registered_email_accounts as _import
 
-    source:
-      - outlook: records 元素 {email,password,client_id,refresh_token[,access_token,totp_secret]}
-      - generic_api: records 元素 {email,code_url[,access_token,totp_secret]}
-      - imap: records 元素 {email,imap_password,imap_server,imap_port,imap_ssl}
-
-    返回 (新增账号数, 跳过数)。已存在账号会跳过；邮箱池中已存在的素材会复用并标记 used。
-    """
-    source = (source or "").strip().lower()
-    if source not in ("outlook", "generic_api", "imap"):
-        raise ValueError("source 必须显式传入 outlook / generic_api / imap")
-
-    with _LOCK:
-        accounts = _load_accounts()
-        outlook_rows = _load_outlook()
-        generic_rows = _load_generic_api_emails()
-        imap_rows = _load_imap_emails()
-        inserted = skipped = 0
-
-        for raw in records:
-            email = (raw.get("email") or "").strip()
-            if not email:
-                skipped += 1
-                continue
-            if _find_by_email(accounts, email):
-                skipped += 1
-                continue
-
-            now = _now()
-            original_line = email
-            pool_row = None
-
-            if source == "imap":
-                password = str(raw.get("imap_password") or raw.get("password") or "").strip()
-                server = str(raw.get("imap_server") or raw.get("server") or "").strip()
-                try:
-                    port = int(raw.get("imap_port") or raw.get("port") or 993)
-                except (TypeError, ValueError):
-                    port = 0
-                if not password or not server or not (1 <= port <= 65535):
-                    skipped += 1
-                    continue
-                ssl_raw = raw.get("imap_ssl", raw.get("use_ssl", True))
-                use_ssl = ssl_raw if isinstance(ssl_raw, bool) else str(ssl_raw).strip().lower() not in {"0", "false", "no", "off"}
-                pool_row = _find_by_email(imap_rows, email)
-                values = {
-                    "imap_password": password,
-                    "imap_server": server,
-                    "imap_port": port,
-                    "imap_username": str(raw.get("imap_username") or raw.get("username") or "").strip(),
-                    "imap_ssl": bool(use_ssl),
-                }
-                if pool_row is None:
-                    pool_row = {
-                        "id": _next_id(imap_rows), "email": email, **values,
-                        "status": "used", "used_at": now,
-                        "note": "导入为已注册账号，用于 Codex 授权", "imported_at": now,
-                    }
-                    imap_rows.append(pool_row)
-                else:
-                    pool_row.update(values)
-                pool_row["status"] = "used"
-                pool_row["used_at"] = pool_row.get("used_at") or now
-                pool_row["completed_at"] = pool_row.get("completed_at") or now
-                pool_row["note"] = pool_row.get("note") or "导入为已注册账号，用于 Codex 授权"
-                pool_row["copy_line"] = _imap_email_line(pool_row)
-                original_line = _imap_email_line(pool_row)
-            elif source == "generic_api":
-                code_url = (raw.get("code_url") or raw.get("url") or "").strip()
-                if not code_url:
-                    skipped += 1
-                    continue
-                pool_row = _find_by_email(generic_rows, email)
-                if pool_row is None:
-                    pool_row = {
-                        "id": _next_id(generic_rows),
-                        "email": email,
-                        "code_url": code_url,
-                        "status": "used",
-                        "used_at": now,
-                        "note": "导入为已注册账号，用于 Codex 授权",
-                        "imported_at": now,
-                    }
-                    generic_rows.append(pool_row)
-                else:
-                    pool_row["code_url"] = code_url or pool_row.get("code_url")
-                pool_row["status"] = "used"
-                pool_row["used_at"] = pool_row.get("used_at") or now
-                pool_row["completed_at"] = pool_row.get("completed_at") or now
-                pool_row["note"] = pool_row.get("note") or "导入为已注册账号，用于 Codex 授权"
-                pool_row["copy_line"] = _generic_api_email_line(pool_row)
-                original_line = _generic_api_email_line(pool_row)
-            else:
-                password = (raw.get("password") or "").strip()
-                client_id = (raw.get("client_id") or raw.get("clientId") or "").strip()
-                refresh_token = (raw.get("refresh_token") or raw.get("refreshToken") or "").strip()
-                if not (password and client_id and refresh_token):
-                    skipped += 1
-                    continue
-                pool_row = _find_by_email(outlook_rows, email)
-                if pool_row is None:
-                    pool_row = {
-                        "id": _next_id(outlook_rows),
-                        "email": email,
-                        "password": password,
-                        "client_id": client_id,
-                        "refresh_token": refresh_token,
-                        "status": "used",
-                        "used_at": now,
-                        "note": "导入为已注册账号，用于 Codex 授权",
-                        "imported_at": now,
-                    }
-                    outlook_rows.append(pool_row)
-                else:
-                    pool_row["password"] = password or pool_row.get("password")
-                    pool_row["client_id"] = client_id or pool_row.get("client_id")
-                    pool_row["refresh_token"] = refresh_token or pool_row.get("refresh_token")
-                pool_row["status"] = "used"
-                pool_row["used_at"] = pool_row.get("used_at") or now
-                pool_row["completed_at"] = pool_row.get("completed_at") or now
-                pool_row["note"] = pool_row.get("note") or "导入为已注册账号，用于 Codex 授权"
-                pool_row["copy_line"] = _outlook_line(pool_row)
-                original_line = _outlook_line(pool_row)
-
-            row_id = _next_id(accounts)
-            access_token = (raw.get("access_token") or raw.get("token") or "").strip()
-            totp_secret = (raw.get("totp_secret") or raw.get("totp") or "").strip() or None
-            account = {
-                "id": row_id,
-                "email": email,
-                "created_at": now,
-                "access_token": access_token,
-                "totp_secret": totp_secret,
-                "user_id": raw.get("user_id"),
-                "user_name": raw.get("user_name") or "Imported Account",
-                "plan_type": raw.get("plan_type"),
-                "expires_at": raw.get("expires_at"),
-                "device_id": raw.get("device_id"),
-                "registration_password": (raw.get("registration_password") or raw.get("account_password") or "").strip(),
-                "proxy_used": raw.get("proxy_used"),
-                "email_source": source,
-                "extra_json": json.dumps({"imported_registered": True}, ensure_ascii=False),
-                "codex_status": raw.get("codex_status") or "",
-                "codex_error": raw.get("codex_error"),
-                "updated_at": now,
-                "original_email_line": original_line,
-            }
-            if source == "outlook":
-                account["password"] = pool_row.get("password")
-                account["client_id"] = pool_row.get("client_id")
-                account["refresh_token"] = pool_row.get("refresh_token")
-            account["copy_line"] = _account_line(account)
-            accounts.append(account)
-
-            pool_row["registered_account_id"] = row_id
-            pool_row["access_token"] = access_token
-            if totp_secret:
-                pool_row["totp_secret"] = totp_secret
-            inserted += 1
-
-        _save_outlook(outlook_rows)
-        _save_generic_api_emails(generic_rows)
-        _save_imap_emails(imap_rows)
-        _save_accounts(accounts)
-        return inserted, skipped
+    return _import(records, source)
 
 
 def import_codex_credential_accounts(records: list[dict]) -> tuple[int, int, int]:
     """Import OpenAI login credentials without requiring mailbox material."""
     with _LOCK:
-        accounts = _load_accounts()
-        inserted = updated = skipped = 0
-        for raw in records:
-            email = str(raw.get("email") or "").strip()
-            password = str(raw.get("registration_password") or "")
-            totp_secret = str(raw.get("totp_secret") or "").strip()
-            if not email or not password or not totp_secret:
-                skipped += 1
-                continue
+        _ensure_sqlite()
+        with closing(_sqlite_conn()) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                accounts = _load_accounts(conn=conn)
+                next_account_id = _account_next_id(conn)
+                inserted = updated = skipped = 0
+                for raw in records:
+                    email = str(raw.get("email") or "").strip()
+                    password = str(raw.get("registration_password") or "")
+                    totp_secret = str(raw.get("totp_secret") or "").strip()
+                    if not email or not password or not totp_secret:
+                        skipped += 1
+                        continue
 
-            row = _find_by_email(accounts, email)
-            now = _now()
-            if row is not None:
-                if str(row.get("access_token") or "").strip():
-                    skipped += 1
-                    continue
-                row["registration_password"] = password
-                row["totp_secret"] = totp_secret
-                row["codex_login_mode"] = "credentials"
-                row["twofa_status"] = "active"
-                row["twofa_error"] = None
-                row["updated_at"] = now
-                updated += 1
-                continue
+                    row = _find_by_email(accounts, email)
+                    now = _now()
+                    if row is not None:
+                        if str(row.get("access_token") or "").strip():
+                            skipped += 1
+                            continue
+                        row["registration_password"] = password
+                        row["totp_secret"] = totp_secret
+                        row["codex_login_mode"] = "credentials"
+                        row["twofa_status"] = "active"
+                        row["twofa_error"] = None
+                        row["updated_at"] = now
+                        updated += 1
+                        continue
 
-            accounts.append({
-                "id": _next_id(accounts),
-                "email": email,
-                "created_at": now,
-                "updated_at": now,
-                "access_token": "",
-                "registration_password": password,
-                "totp_secret": totp_secret,
-                "twofa_status": "active",
-                "twofa_error": None,
-                "codex_login_mode": "credentials",
-                "codex_status": "",
-                "codex_error": None,
-                "user_name": "Imported Credential Account",
-                "email_source": "credentials",
-                "original_email_line": email,
-                "extra_json": json.dumps({"imported_credentials": True}, ensure_ascii=False),
-            })
-            inserted += 1
+                    accounts.append({
+                        "id": next_account_id,
+                        "email": email,
+                        "created_at": now,
+                        "updated_at": now,
+                        "access_token": "",
+                        "registration_password": password,
+                        "totp_secret": totp_secret,
+                        "twofa_status": "active",
+                        "twofa_error": None,
+                        "codex_login_mode": "credentials",
+                        "codex_status": "",
+                        "codex_error": None,
+                        "user_name": "Imported Credential Account",
+                        "email_source": "credentials",
+                        "original_email_line": email,
+                        "extra_json": json.dumps({"imported_credentials": True}, ensure_ascii=False),
+                    })
+                    next_account_id += 1
+                    inserted += 1
 
-        _save_accounts(accounts)
+                _save_accounts(accounts, conn=conn)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        if inserted or updated:
+            _refresh_account_exports_after_bulk_write()
         return inserted, updated, skipped
 
 
@@ -5705,7 +5880,7 @@ def delete_job(job_id: int, *, delete_log: bool = True, allow_running: bool = Fa
             try:
                 Path(log_file).unlink(missing_ok=True)
             except OSError:
-                logger.debug("删除注册任务日志失败: %s", log_file, exc_info=True)
+                logger.debug("Không thể xóa nhật ký tác vụ đăng ký: %s", log_file, exc_info=True)
     return True
 
 
@@ -5803,7 +5978,7 @@ def migrate_legacy_files() -> dict:
                 )
                 summary["accounts_imported"] += 1
             except (OSError, TypeError, ValueError, json.JSONDecodeError) as exc:
-                logger.debug("无法迁移账号文件 %s：%s: %s", jf, type(exc).__name__, exc)
+                logger.debug("Không thể di chuyển tệp tài khoản %s: %s: %s", jf, type(exc).__name__, exc)
                 continue
 
     for txt in (_PROJECT_ROOT / "outlook_accounts.txt", _OUTLOOK_TXT):
@@ -5838,7 +6013,7 @@ def migrate_legacy_files() -> dict:
             for email in emails:
                 release_outlook(email, status="used")
         except (OSError, UnicodeError, TypeError, ValueError, sqlite3.Error):
-            logger.debug("迁移已使用 Outlook 邮箱状态失败", exc_info=True)
+            logger.debug("Không thể di chuyển trạng thái hộp thư Outlook đã sử dụng", exc_info=True)
 
     return summary
 

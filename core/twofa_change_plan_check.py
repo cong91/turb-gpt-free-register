@@ -16,7 +16,7 @@ def run_twofa_plan_check(
         result["plan_check"] = {"accepted": False, "error": "access token is missing"}
         return
     try:
-        from core.account_export import BrowserPageTransport
+        from core.browser_transport import BrowserPageTransport
         from core.plan_check_service import run_sync_plan_check
 
         plan_result = run_sync_plan_check(

@@ -9,6 +9,11 @@ from core.browser_email_entry import (
     _submit_email_step,
     _type_email_address,
 )
+from core.browser_login_password_choice import (
+    choose_login_password,
+    has_login_password_form,
+    is_trusted_login_url,
+)
 from core.browser_page_actions import (
     _clear_otp_inputs,
     _click_any,
@@ -65,6 +70,8 @@ def _page_state(driver) -> dict:
           url: location.href,
           body: (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 1600),
           inputs,
+          mfaChallenge: [...document.querySelectorAll('form[action*="/mfa-challenge" i]')]
+            .some(form => [...form.elements].some(el => el.matches('input[name="code"], input[autocomplete="one-time-code"], input[maxlength="6"]') && enabled(el))),
           accountChooser: sessionEntry && otherAccount
         };
         """) or {}
@@ -95,7 +102,7 @@ def classify_login_state(driver) -> str:
         and parsed_url.path == "/auth/callback"
     ):
         return "accepted"
-    if parsed_url.scheme != "https" or host != "auth.openai.com" or port not in {None, 443}:
+    if not is_trusted_login_url(url):
         return "untrusted"
     path = parsed_url.path.lower()
     dead_code = detect_account_unusable_text(body)
@@ -135,17 +142,24 @@ def classify_login_state(driver) -> str:
     if any(marker in body for marker in account_chooser_markers):
         return "account_chooser"
 
+    rejection_markers = ("incorrect", "invalid", "expired", "try again", "错误", "无效", "过期")
+    rejected = any(marker in body for marker in rejection_markers)
+    if state.get("mfaChallenge") is True:
+        return "totp_invalid" if rejected else "totp"
+
     email_markers = (
         "email-verification",
         "email_otp",
         "sent a code to your email",
         "code to your email",
         "check your inbox",
+        "mã đến email của bạn",
+        "mã tới email của bạn",
+        "kiểm tra hộp thư đến",
         "邮箱验证码",
         "電子メールに送信",
     )
-    if any(marker in path or marker in body for marker in email_markers):
-        rejected = any(marker in body for marker in ("incorrect", "invalid", "expired", "try again", "错误", "无效", "过期"))
+    if path.rstrip("/") == "/verify-email" or any(marker in path or marker in body for marker in email_markers):
         return "email_otp_invalid" if rejected else "email_otp"
 
     totp_markers = (
@@ -160,16 +174,21 @@ def classify_login_state(driver) -> str:
         "認証アプリ",
     )
     is_totp = any(marker in path or marker in body for marker in totp_markers)
-    rejection_markers = ("incorrect", "invalid", "expired", "try again", "错误", "无效", "过期")
-    if is_totp and any(marker in body for marker in rejection_markers):
+    if is_totp and rejected:
         return "totp_invalid"
     if is_totp and any(marker in input_text for marker in ("one-time-code", "code", "otp", "numeric", "tel")):
         return "totp"
 
-    if "password" in path and any(marker in body for marker in rejection_markers):
+    if "password" in path and rejected:
         return "password_invalid"
     if any(str(item.get("type") or "").lower() == "password" for item in inputs if isinstance(item, dict)):
         return "password"
+    if any(
+        str(item.get("autocomplete") or "").lower() == "one-time-code"
+        or str(item.get("name") or "").lower() in {"code", "otp"}
+        for item in inputs if isinstance(item, dict)
+    ):
+        return "ambiguous_code"
     return "unknown"
 
 
@@ -184,6 +203,12 @@ def _wait_for_login_state(
     last_ignored_state = ""
     while time.time() < end:
         state = classify_login_state(driver)
+        if (
+            "password" in ignored_states
+            and state in {"email_otp", "email_otp_invalid", "ambiguous_code"}
+            and has_login_password_form(driver)
+        ):
+            state = "password"
         if state != "unknown" and state not in ignored_states:
             return state
         if state in ignored_states:
@@ -195,13 +220,13 @@ def _wait_for_login_state(
 def _log_state_snapshot(driver, reason: str) -> None:
     if not callable(getattr(driver, "execute_script", None)):
         logger.warning(
-            "[Codex][Credential] 登录状态诊断失败：reason=%s error=driver_snapshot_unavailable",
+            "[Codex][Credential] Không thể chẩn đoán trạng thái đăng nhập：reason=%s error=driver_snapshot_unavailable",
             reason,
         )
         return
     snapshot = _page_state(driver)
     logger.warning(
-        "[Codex][Credential] 登录状态诊断：reason=%s input_count=%s",
+        "[Codex][Credential] Chẩn đoán trạng thái đăng nhập：reason=%s input_count=%s",
         reason,
         len(snapshot.get("inputs") or []),
     )
@@ -323,12 +348,12 @@ def _select_matching_account(driver, email: str, timeout: float = 12.0) -> bool:
             return 'selected';
             """, target)
             if result == "selected":
-                logger.info("[Codex][Credential] 已选择匹配的 OAuth account chooser 项")
+                logger.info("[Codex][Credential] Đã chọn mục phù hợp mà OAuth account chooser hiển thị")
                 return True
             if result != "wait":
                 return False
         except WebDriverException:
-            logger.debug("[Codex][Credential] account chooser 选择失败")
+            logger.debug("[Codex][Credential] account chooser không chọn được mục")
             return False
         time.sleep(0.4)
     return False
@@ -366,9 +391,9 @@ def _open_and_submit_email(driver, email: str, auth_url: str) -> str:
         check_login_state()
         _submit_email_step(driver, email)
     except _LoginStateChanged as exc:
-        logger.info("[Codex][Credential] Auth 页无需输入邮箱：state=%s", exc.state)
+        logger.info("[Codex][Credential] Auth không yêu cầu nhập email：state=%s", exc.state)
         return exc.state
-    logger.info("[Codex][Credential] 已提交账号邮箱")
+    logger.info("[Codex][Credential] Đã gửi địa chỉ email của tài khoản")
     return "email_submitted"
 
 
@@ -396,7 +421,7 @@ def _submit_password(driver, password: str, timeout: float = 25.0) -> None:
             _human_type_text(driver, elements[0], password, clear=True)
             human_delay("form")
             _click_continue(driver)
-            logger.info("[Codex][Credential] 已提交账号密码")
+            logger.info("[Codex][Credential] Đã gửi mật khẩu của tài khoản")
             return
         time.sleep(0.4)
     raise RuntimeError("Codex credential password input not found")
@@ -407,7 +432,7 @@ def _submit_totp_code(driver, code: str) -> None:
     _type_otp(driver, code)
     human_delay("otp_input")
     _click_continue(driver)
-    logger.info("[Codex][Credential] 已提交 authenticator code")
+    logger.info("[Codex][Credential] Đã gửi mã authenticator")
 
 
 def request_email_otp(otp_provider, email: str, after_ts: float | None) -> str:
@@ -483,7 +508,7 @@ def _submit_email_otp(driver, code: str) -> None:
         ], timeout=20)
     except Exception:  # noqa: BLE001 - browser exceptions may contain input values.
         raise RuntimeError("Codex credential email OTP submission failed") from None
-    logger.info("[Codex][Credential] 已提交邮箱验证码")
+    logger.info("[Codex][Credential] Đã gửi mã xác minh qua email")
 
 
 def _state_error(state: str, driver=None) -> Exception:
@@ -520,7 +545,7 @@ def login_with_credentials(
     entry_state = _open_and_submit_email(driver, credentials.email, auth_url)
     if entry_state in {
         "accepted", "account_chooser", "password", "password_invalid", "totp", "totp_invalid",
-        "email_otp", "email_otp_invalid",
+        "email_otp", "email_otp_invalid", "ambiguous_code",
     } or (isinstance(entry_state, str) and entry_state.startswith("deactivated:")):
         state = entry_state
     else:
@@ -528,6 +553,13 @@ def login_with_credentials(
     if entry_state in {"email_otp", "email_otp_invalid"}:
         otp_after_ts = None
     state = _resolve_account_chooser(driver, credentials.email, state)
+    if (
+        credentials.password
+        and state in {"email_otp", "email_otp_invalid", "ambiguous_code"}
+        and choose_login_password(driver)
+    ):
+        # The login form can replace the code form without changing the URL.
+        state = "password"
     password_submitted = False
     email_attempts = 0
     previous_email_code = None

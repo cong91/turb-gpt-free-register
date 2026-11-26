@@ -561,7 +561,7 @@ def _check_account_plan_impl(
                     parsed.update(route_meta)
                     return parsed
         except Exception as exc:
-            logger.debug("套餐查询失败: %s: %s", type(exc).__name__, exc, exc_info=True)
+            logger.debug("Tra cứu gói thất bại: %s: %s", type(exc).__name__, exc, exc_info=True)
             last_result = {
                 "ok": False,
                 "checked_at": now_iso(),
@@ -589,7 +589,7 @@ def _check_account_plan_impl(
                 except Exception:  # noqa: BLE001, S110
                     pass
 
-        last_result = last_result or {"ok": False, "checked_at": now_iso(), "error": "未知错误", "retryable": True}
+        last_result = last_result or {"ok": False, "checked_at": now_iso(), "error": "lỗi không xác định", "retryable": True}
         last_result.update({
             "attempt_count": attempt,
             "max_attempts": attempts,
@@ -602,7 +602,7 @@ def _check_account_plan_impl(
 
         wait_seconds = _retry_wait_seconds(resp, base_delay, attempt)
         logger.warning(
-            "套餐查询临时失败，第 %s/%s 次，%.1fs 后重试: %s",
+            "Tra cứu gói tạm thời thất bại，lần %s/%s，thử lại sau %.1fs: %s",
             attempt,
             attempts,
             wait_seconds,

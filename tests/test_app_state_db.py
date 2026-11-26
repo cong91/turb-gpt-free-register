@@ -170,12 +170,13 @@ class AppStateDbTests(unittest.TestCase):
                 patch.object(db, "_schedule_static_viewer_refresh"),
             ):
                 db._save_accounts([{"id": 1, "email": "first@example.com"}])
-                db._save_accounts([
-                    {"id": 1, "email": "first@example.com"},
-                    {"id": 2, "email": "newer@example.com"},
-                ])
-
-                db._save_accounts([{"id": 1, "email": "first@example.com", "note": "updated"}])
+                stale_snapshot = db._load_accounts()
+                self.assertEqual(
+                    db.insert_account(email="newer@example.com", access_token=""),
+                    2,
+                )
+                stale_snapshot[0]["note"] = "updated"
+                db._save_accounts(stale_snapshot)
 
                 rows = db.list_accounts()
 

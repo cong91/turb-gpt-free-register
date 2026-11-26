@@ -44,7 +44,7 @@ def enqueue_registration_auto_pay153(
         )
     except Exception as exc:  # noqa: BLE001 - registration failure must remain recorded.
         logger.warning(
-            "[PAY.153][注册后] 2FA 失败后的套餐/PAY 入队异常: account_id=%s error=%s: %s",
+            "[PAY.153][Sau đăng ký] 2FA thất bại nên gặp lỗi khi xếp hàng tác vụ kiểm tra gói/PAY để xử lý: account_id=%s error=%s: %s",
             account_id,
             type(exc).__name__,
             str(exc)[:180],
@@ -57,9 +57,9 @@ def enqueue_registration_auto_pay153(
 
     if not queued.get("accepted") and not queued.get("busy"):
         logger.warning(
-            "[PAY.153][注册后] 2FA 失败后的套餐/PAY 入队失败: account_id=%s error=%s",
+            "[PAY.153][Sau đăng ký] 2FA thất bại nên không thể xếp hàng tác vụ kiểm tra gói/PAY để xử lý: account_id=%s error=%s",
             account_id,
-            queued.get("error") or "未知错误",
+            queued.get("error") or "lỗi không xác định",
         )
     return queued
 
@@ -96,7 +96,7 @@ def enqueue_registration_pay153_retry(
         )
     except Exception as exc:  # noqa: BLE001 - report an operator-visible retry error.
         logger.warning(
-            "[PAY.153] 手动重试入队异常: account_id=%s error=%s: %s",
+            "[PAY.153] Lỗi khi xếp hàng thử lại thủ công: account_id=%s error=%s: %s",
             account_id,
             type(exc).__name__,
             str(exc)[:180],
@@ -139,7 +139,7 @@ def _persist(account_id: int, result: dict) -> None:
         db.update_account_pay153(account_id, result)
     except Exception as exc:  # noqa: BLE001 - persistence must not hide the checkout result.
         logger.warning(
-            "[PAY.153][注册后] 保存账号状态失败: account_id=%s error=%s: %s",
+            "[PAY.153][Sau đăng ký] Không thể lưu trạng thái tài khoản: account_id=%s error=%s: %s",
             account_id,
             type(exc).__name__,
             str(exc)[:180],
@@ -164,7 +164,7 @@ def _already_completed_result(account_id: int) -> dict | None:
         account = db.get_account(account_id)
     except Exception as exc:  # noqa: BLE001 - a read failure must not block a first attempt.
         logger.debug(
-            "[PAY.153][注册后] 读取既有状态失败，继续首次 checkout: account_id=%s error=%s",
+            "[PAY.153][Sau đăng ký] Không đọc được trạng thái hiện có， tiếp tục thực hiện lần đầu với checkout: account_id=%s error=%s",
             account_id,
             type(exc).__name__,
         )
@@ -235,7 +235,7 @@ def run_registration_auto_pay153(
             "checkout_session_kind": "unknown",
             "checked_at": _checked_at(),
         }
-        logger.warning("[PAY.153][注册后] %s: %s", email, result["error"])
+        logger.warning("[PAY.153][Sau đăng ký] %s: %s", email, result["error"])
         _persist(account_id, result)
         return result
     if claim_status == "completed":
@@ -285,7 +285,7 @@ def run_registration_auto_pay153(
                 proxy=active_proxy,
                 browser_transport=browser_transport,
                 verify_proxy_country=False if browser_transport is not None else None,
-                log=lambda message: logger.info("[PAY.153][注册后] %s", str(message)[:300]),
+                log=lambda message: logger.info("[PAY.153][Sau đăng ký] %s", str(message)[:300]),
             )
         raw_result = raw_result if isinstance(raw_result, dict) else {}
         payload = raw_result.get("result") if isinstance(raw_result.get("result"), dict) else {}
@@ -322,6 +322,6 @@ def run_registration_auto_pay153(
             "checkout_session_kind": "unknown",
             "checked_at": _checked_at(),
         }
-        logger.warning("[PAY.153][注册后] %s: %s", email, result["error"])
+        logger.warning("[PAY.153][Sau đăng ký] %s: %s", email, result["error"])
         _persist(account_id, result)
         return result

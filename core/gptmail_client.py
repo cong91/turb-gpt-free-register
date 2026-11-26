@@ -79,7 +79,7 @@ def pick_account() -> GPTMailAccount:
         raise GPTMailError("GPTMail 生成邮箱响应缺少有效 email")
     account = GPTMailAccount(email=email)
     _CONTEXT_CACHE[_cache_key(email)] = account
-    logger.info("[GPTMail] 已生成临时邮箱: %s", email)
+    logger.info("[GPTMail] Đã tạo hộp thư tạm thời: %s", email)
     return account
 
 
@@ -91,7 +91,7 @@ def get_account_context(email: str) -> GPTMailAccount | None:
 def release_account(email: str, status: str = "available", note: str | None = None) -> None:
     """GPTMail 地址无需入池，任务结束时只清理本进程上下文。"""
     _CONTEXT_CACHE.pop(_cache_key(email), None)
-    logger.info("[GPTMail] 已释放临时邮箱: %s（status=%s, note=%s）", email, status, note or "")
+    logger.info("[GPTMail] Đã giải phóng hộp thư tạm thời: %s（status=%s, note=%s）", email, status, note or "")
 
 
 def _timestamp(item: dict) -> float | None:
@@ -143,7 +143,7 @@ def fetch_latest_otp(
     settle_until: float | None = None
     last_error = "收件箱为空或尚未出现新的 OpenAI 验证码"
 
-    logger.info("[GPTMail] 开始轮询邮箱 %s，最长 %ss", target, wait_seconds)
+    logger.info("[GPTMail] Bắt đầu kiểm tra định kỳ hộp thư %s， tối đa %ss", target, wait_seconds)
     while time.monotonic() <= deadline:
         try:
             data = _get("/api/emails", params={"email": target})
@@ -183,7 +183,7 @@ def fetch_latest_otp(
                     best_otp = otp
                     best_timestamp = candidate_time
                     settle_until = time.monotonic() + settle
-                    logger.info("[GPTMail] 锁定 OTP 候选，等待 %ss 确认", settle)
+                    logger.info("[GPTMail] Đã chọn OTP ứng viên， chờ %ss để xác nhận", settle)
 
             now = time.monotonic()
             if best_otp and settle_until is not None and now >= settle_until:

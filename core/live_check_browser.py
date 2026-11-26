@@ -7,7 +7,9 @@
 import logging
 import time
 
+from core.browser_chatgpt_session import _fetch_chatgpt_session
 from core.browser_email_entry import _submit_email_step, _type_email_address
+from core.browser_login_password_choice import is_login_code_entry
 from core.browser_page_actions import (
     _clear_otp_inputs,
     _click_continue,
@@ -22,7 +24,6 @@ from core.browser_page_actions import (
 from core.browser_selenium_adapter import build_selenium_driver as _build_driver
 from core.email_provider import wait_for_otp
 from core.humanize import delay as human_delay
-from core.registration_flow import _fetch_chatgpt_session
 from core.roxy_codex_oauth import (
     _fill_login_password_if_present,
     _fill_mfa_challenge_if_present,
@@ -44,13 +45,13 @@ def _submit_email_otp(driver, email: str, *, email_source: str | None, otp_after
     after_ts = otp_after_ts
     for attempt in range(1, _OTP_MAX_ATTEMPTS + 1):
         if current_otp is None:
-            logger.info("[查活][Browser] 等待邮箱 OTP：%s（第 %s/%s 次）", email, attempt, _OTP_MAX_ATTEMPTS)
+            logger.info("[Kiểm tra hoạt động][Browser] Đang chờ email chứa OTP：%s（đang thử %s/%s lần）", email, attempt, _OTP_MAX_ATTEMPTS)
             kwargs = {"after_ts": after_ts, "email_source": email_source}
             if previous_submitted:
                 kwargs["before_code"] = previous_submitted
             current_otp = wait_for_otp(email, **kwargs)
         previous_submitted = current_otp
-        logger.info("[查活][Browser] 已收到邮箱 OTP，填写并提交")
+        logger.info("[Kiểm tra hoạt động][Browser] Đã nhận được email chứa OTP， điền mã rồi gửi")
         _wait_for_otp_input(driver, timeout=30)
         _clear_otp_inputs(driver)
         _type_otp(driver, current_otp)
@@ -60,7 +61,7 @@ def _submit_email_otp(driver, email: str, *, email_source: str | None, otp_after
             return
         if attempt >= _OTP_MAX_ATTEMPTS:
             raise RuntimeError("邮箱验证码连续错误/过期，浏览器登录失败")
-        logger.warning("[查活][Browser] 验证码无效/过期，重发后重取（%s/%s）", attempt + 1, _OTP_MAX_ATTEMPTS)
+        logger.warning("[Kiểm tra hoạt động][Browser] Mã xác minh không hợp lệ/hết hạn， gửi lại rồi lấy mã mới（%s/%s）", attempt + 1, _OTP_MAX_ATTEMPTS)
         after_ts = time.time()
         from core.registration_flow import _resend_or_restart_email_otp
 
@@ -97,7 +98,7 @@ def browser_refresh_session(email: str, *, email_source: str | None = None) -> d
     try:
         driver = _build_driver(opened)
         driver.set_page_load_timeout(int(_roxy_cfg.ROXY_SELENIUM_TIMEOUT))
-        logger.info("[查活][Browser] 开始浏览器登录：%s，profile=%s", email, opened.profile_id)
+        logger.info("[Kiểm tra hoạt động][Browser] Bắt đầu đăng nhập bằng trình duyệt：%s，profile=%s", email, opened.profile_id)
 
         otp_after_ts = time.time()
         _safe_get(
@@ -111,21 +112,22 @@ def browser_refresh_session(email: str, *, email_source: str | None = None) -> d
         _page_warmup(driver, reason="live_check_login")
         _maybe_accept(driver)
 
-        _type_email_address(driver, email, timeout=12)
-        human_delay("form")
-        _submit_email_step(driver)
-        logger.info("[查活][Browser] 已提交邮箱，等待密码页/验证码页")
+        if not is_login_code_entry(driver):
+            _type_email_address(driver, email, timeout=12)
+            human_delay("form")
+            _submit_email_step(driver)
+            logger.info("[Kiểm tra hoạt động][Browser] Đã gửi địa chỉ email， đang chờ trang nhập mật khẩu/trang nhập mã xác minh")
 
         pw_result = _fill_login_password_if_present(driver, email, timeout=18)
         if pw_result == "next_step" and _is_mfa_challenge_page(driver):
             _fill_mfa_challenge_if_present(driver, email, timeout=15)
-            logger.info("[查活][Browser] 密码 + MFA 登录完成，读取 session")
+            logger.info("[Kiểm tra hoạt động][Browser] Đăng nhập bằng mật khẩu + MFA đã hoàn tất， đang đọc session")
         else:
             if not _is_email_verification_page(driver):
                 _fill_mfa_challenge_if_present(driver, email, timeout=15)
             if _is_email_verification_page(driver):
                 _submit_email_otp(driver, email, email_source=email_source, otp_after_ts=otp_after_ts)
-            logger.info("[查活][Browser] 邮箱登录完成，读取 session")
+            logger.info("[Kiểm tra hoạt động][Browser] Đã đăng nhập bằng email， đang đọc session")
 
         session_info = _fetch_chatgpt_session(driver, timeout=120)
         access_token = str(session_info.get("accessToken") or "")

@@ -161,22 +161,18 @@ class EmailChangeApiTests(unittest.TestCase):
         self.assertNotIn("password: ", script)
         self.assertNotIn("totp_secret: ", script)
 
-    @patch("webui.email_change_api.db.get_personal_info_change_export_rows")
+    @patch("webui.email_change_api.db.get_personal_info_change_export_snapshot")
     @patch("webui.email_change_api.db.get_personal_info_change_batch")
-    def test_export_route_downloads_db_backed_batch_in_modern_format(self, get_batch, get_rows):
-        get_batch.return_value = {"batch_id": "batch-1", "mode": "email", "exportable_count": 2}
-        get_rows.return_value = [
-            {
-                "email": "new-one@example.com",
-                "registration_password": "pass-one",
-                "totp_secret": "TOTPONE",
-            },
-            {
-                "email": "new-two@example.com",
-                "registration_password": "pass-two",
-                "totp_secret": "TOTPTWO",
-            },
-        ]
+    def test_export_route_downloads_db_backed_batch_in_modern_format(self, get_batch, get_snapshot):
+        get_batch.return_value = {
+            "batch_id": "batch-1", "mode": "email", "exportable_count": 2,
+            "export_revision": "frozen-revision",
+        }
+        get_snapshot.return_value = (
+            2,
+            "new-one@example.com | pass-one | TOTPONE\n"
+            "new-two@example.com | pass-two | TOTPTWO\n",
+        )
 
         response = self.client.post(
             "/api/accounts/change-email/export",
@@ -193,7 +189,55 @@ class EmailChangeApiTests(unittest.TestCase):
         self.assertIn("attachment", response.headers["Content-Disposition"])
         self.assertEqual(response.headers["Cache-Control"], "no-store, max-age=0")
         get_batch.assert_called_once_with("batch-1")
-        get_rows.assert_called_once_with("batch-1")
+        get_snapshot.assert_called_once_with("batch-1", expected_revision="frozen-revision")
+
+    @patch("webui.email_change_api.db.get_personal_info_change_export_snapshot", return_value=None)
+    @patch("webui.email_change_api.db.get_personal_info_change_batch", return_value={
+        "batch_id": "stale", "mode": "email", "exportable_count": 1,
+        "export_revision": "expected-revision",
+    })
+    def test_export_route_rejects_batch_when_frozen_candidates_are_no_longer_safe(self, _get_batch, get_snapshot):
+        response = self.client.post(
+            "/api/accounts/change-email/export",
+            json={"batch_id": "stale"},
+            headers={"Origin": "http://localhost"},
+        )
+
+        self.assertEqual(response.status_code, 409)
+        get_snapshot.assert_called_once_with("stale", expected_revision="expected-revision")
+
+    @patch("webui.email_change_api.db.get_personal_info_change_export_snapshot", return_value=None)
+    @patch("webui.email_change_api.db.get_personal_info_change_batch")
+    def test_export_snapshot_rejects_same_count_batch_revision_replacement(self, get_batch, get_snapshot):
+        get_batch.return_value = {
+            "batch_id": "batch-race", "mode": "email", "exportable_count": 1,
+            "export_revision": "revision-a",
+        }
+        get_snapshot.return_value = None
+
+        response = self.client.post(
+            "/api/accounts/change-email/export",
+            json={"batch_id": "batch-race"},
+            headers={"Origin": "http://localhost"},
+        )
+
+        self.assertEqual(response.status_code, 409)
+        get_snapshot.assert_called_once_with("batch-race", expected_revision="revision-a")
+
+    @patch("webui.email_change_api.db.get_personal_info_change_batch", return_value={
+        "batch_id": "legacy", "mode": "email", "exportable_count": 1,
+    })
+    @patch("webui.email_change_api.db.get_personal_info_change_export_snapshot")
+    def test_export_route_rejects_legacy_batch_without_retryable_refresh_hint(self, get_snapshot, _get_batch):
+        response = self.client.post(
+            "/api/accounts/change-email/export",
+            json={"batch_id": "legacy"},
+            headers={"Origin": "http://localhost"},
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("无法安全导出", response.get_json()["error"])
+        get_snapshot.assert_not_called()
 
     @patch("webui.email_change_api.db.get_personal_info_change_batch", return_value=None)
     def test_export_route_rejects_unknown_batch(self, _get_batch):

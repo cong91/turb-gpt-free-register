@@ -671,10 +671,10 @@ def create_codex_agent_identity(
     :param verify_task: 是否验证 task 注册（可选）
     :return: auth.json dict
     """
-    _banner("Codex Agent Identity 注册开始")
+    _banner("Bắt đầu đăng ký Codex Agent Identity")
 
     # Step 1: 解码 JWT 获取账号信息
-    _log("Step 1", "解码 JWT 获取账号信息...")
+    _log("Step 1", "Giải mã JWT để lấy thông tin tài khoản...")
     session = get_session_from_access_token(access_token)
     account_id = session["accountId"]
     chatgpt_user_id = session["userId"]
@@ -690,27 +690,27 @@ def create_codex_agent_identity(
     _log("Step 1", f"plan_type={plan_type}", "OK")
 
     # Step 2: 生成 Ed25519 密钥对
-    _log("Step 2", "生成 Ed25519 密钥对...")
+    _log("Step 2", "Tạo cặp khóa Ed25519...")
     private_key_b64, public_key_ssh = generate_ed25519_keypair()
-    _log("Step 2", "Ed25519 私钥已生成（不输出私钥内容）", "OK")
+    _log("Step 2", "Đã tạo khóa riêng Ed25519 (không xuất nội dung khóa riêng)", "OK")
     _log("Step 2", f"public_key_fingerprint={_fingerprint(public_key_ssh)}", "OK")
 
     # Step 3: 注册 agent
-    _log("Step 3", "在 auth.openai.com 注册 agent identity runtime...")
+    _log("Step 3", "Đăng ký agent identity runtime tại auth.openai.com...")
     agent_runtime_id = register_agent(access_token, public_key_ssh, env=env, timeout=timeout)
     _log("Step 3", f"agent_runtime_id={agent_runtime_id}", "OK")
 
     # Step 4: 验证 task 注册（可选）
     if verify_task:
-        _log("Step 4", "验证 task 注册...")
+        _log("Step 4", "Xác minh đăng ký task...")
         try:
             task_id = register_task(access_token, agent_runtime_id, private_key_b64, env=env, timeout=timeout)
             _log("Step 4", f"task_id_fingerprint={_fingerprint(task_id)}", "OK")
         except Exception as e:  # noqa: BLE001
-            _log("Step 4", f"验证失败（不影响 auth.json）: {e}", "WARN")
+            _log("Step 4", f"Xác minh thất bại (không ảnh hưởng đến auth.json): {e}", "WARN")
 
     # Step 5: 生成 auth.json
-    _log("Step 5", "生成 auth.json...")
+    _log("Step 5", "Tạo auth.json...")
     auth_json = generate_auth_json(
         agent_runtime_id=agent_runtime_id,
         private_key_pkcs8_b64=private_key_b64,
@@ -723,9 +723,9 @@ def create_codex_agent_identity(
     )
 
     if output_path:
-        _log("Step 5", "已忽略本地输出路径，凭证由 SQLite 持久化", "OK")
+        _log("Step 5", "Đã bỏ qua đường dẫn đầu ra cục bộ; thông tin xác thực được lưu trong SQLite", "OK")
     else:
-        _log("Step 5", "auth.json 已返回内存对象，由 SQLite 持久化", "OK")
+        _log("Step 5", "auth.json đã được trả về dưới dạng đối tượng trong bộ nhớ và lưu trong SQLite", "OK")
 
     return auth_json
 

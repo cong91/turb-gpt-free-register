@@ -43,6 +43,7 @@ _retired_executors: list[ThreadPoolExecutor] = []
 _executor_lock = threading.RLock()
 # 2FA 补做专用池：与注册 lane 互不排队（见 get_twofa_executor）。
 _twofa_executor: ThreadPoolExecutor | None = None
+_TWOFA_GENERATION_UNSET = object()
 
 _STOP_EVENTS: dict[int, threading.Event] = {}
 _ACTIVE_JOBS: set[int] = set()
@@ -298,7 +299,7 @@ def _deactivate_job(job_id: int) -> None:
                     "NordVPN auto-rotation raised an exception; pending retry",
                     marker="auto-rotation",
                 )
-                logger.exception("[Service] deferred NordVPN rotation 失败")
+                logger.exception("[Service] deferred NordVPN rotation không thành công")
             if rotated:
                 _rotation_pending = False
                 from core.nordvpn_cli import rotation_status_detail
@@ -766,7 +767,7 @@ def _release_unconsumed_job_email(
             discard_on_failure=discard_on_failure,
         ))
     except Exception:
-        logger.exception("[Service] 回收未消耗邮箱失败: %s", email)
+        logger.exception("[Service] Không thu hồi được địa chỉ email chưa sử dụng: %s", email)
         return False
 
 
@@ -974,20 +975,20 @@ def _consume_recoverable_twofa_assignment(email: str | None, reason: str) -> boo
         changed = bool(mark_email_consumed(email))
         if changed:
             logger.info(
-                "[Service] 已消费 2FA 可恢复账号的邮箱 assignment: source=%s email=%s reason=%s",
+                "[Service] Đã đánh dấu phân bổ email của tài khoản có thể khôi phục bằng 2FA là đã dùng trong bản ghi assignment: source=%s email=%s reason=%s",
                 source,
                 email,
                 reason[:180],
             )
         else:
             logger.warning(
-                "[Service] 消费 2FA 可恢复账号邮箱 assignment 未发生状态变化: source=%s email=%s",
+                "[Service] Đánh dấu đã dùng cho phân bổ email của tài khoản có thể khôi phục bằng 2FA trong bản ghi assignment không làm đổi trạng thái: source=%s email=%s",
                 source,
                 email,
             )
         return changed
     except Exception:
-        logger.exception("[Service] 消费 2FA 可恢复账号邮箱 assignment 失败: %s", email)
+        logger.exception("[Service] Đánh dấu đã dùng cho phân bổ email của tài khoản có thể khôi phục bằng 2FA trong bản ghi assignment không thành công: %s", email)
         return False
 
 
@@ -1041,10 +1042,10 @@ def _disable_job_email(email: str | None, reason: str) -> bool:
         from core.email_provider import release_email
 
         source = release_email(email, status="disabled", note=f"自动停用: {reason[:180]}")
-        logger.warning("[Service] 已自动停用邮箱: source=%s email=%s reason=%s", source, email, reason[:220])
+        logger.warning("[Service] Đã tự động vô hiệu hóa địa chỉ email: source=%s email=%s reason=%s", source, email, reason[:220])
         return True
     except Exception:
-        logger.exception("[Service] 自动停用邮箱失败: %s", email)
+        logger.exception("[Service] Không thể tự động vô hiệu hóa địa chỉ email: %s", email)
         return False
 
 
@@ -1082,7 +1083,7 @@ def effective_registration_workers(max_workers: int | None) -> int:
     if rotation_enabled:
         if requested != 1:
             logger.info(
-                "[Service] NordVPN auto-rotation 使用系统全局 IP，workers 从 %s 调整为 1",
+                "[Service] NordVPN auto-rotation dùng IP chung toàn hệ thống nên số IP，workers giảm từ %s xuống còn 1",
                 requested,
             )
         return 1
@@ -1106,7 +1107,7 @@ def get_executor(max_workers: int | None = None) -> ThreadPoolExecutor:
                 old_executor.shutdown(wait=False, cancel_futures=False)
                 _retired_executors.append(old_executor)
                 logger.info(
-                    "[Service] 注册线程池 workers 从 %s 切换为 %s；旧池继续处理已排队任务",
+                    "[Service] Số workers của nhóm luồng đăng ký đổi từ %s thành %s；nhóm cũ tiếp tục xử lý các tác vụ đã xếp hàng",
                     _executor_workers,
                     requested_workers,
                 )
@@ -1262,7 +1263,7 @@ def retry_pending_nordvpn_rotation() -> dict:
         _rotation_pending = False
         return {"ok": True, "message": "NordVPN 轮换成功，注册队列已恢复"}
     except Exception as exc:
-        logger.exception("[Service] retry NordVPN rotation 失败")
+        logger.exception("[Service] retry NordVPN rotation không thành công")
         return {
             "ok": False,
             "error": f"NordVPN 轮换重试异常：{type(exc).__name__}: {exc}",
@@ -1343,14 +1344,14 @@ def _queue_transient_registration_retry(job_id: int, error: object) -> dict | No
     if result.get("ok"):
         next_job = (result.get("job") or {}).get("id")
         logger.warning(
-            "[Job %s] 临时注册失败，已创建新任务 #%s: %s",
+            "[Job %s] Đăng ký gặp lỗi tạm thời，đã tạo tác vụ mới #%s: %s",
             job_id,
             next_job,
             str(error)[:180],
         )
     else:
         logger.warning(
-            "[Job %s] 临时注册失败，但自动重试未创建: %s",
+            "[Job %s] Đăng ký gặp lỗi tạm thời，nhưng chưa tạo lượt thử lại tự động: %s",
             job_id,
             str(result.get("error") or "unknown")[:180],
         )
@@ -1369,7 +1370,7 @@ def _registration_cleanup_allows_retry(job_id: int, cleanup_succeeded: bool) -> 
 
             return not has_active_batch_assignment(job_id)
         except Exception:
-            logger.exception("[Job %s] 无法确认 Gmail API URL assignment 是否已终态", job_id)
+            logger.exception("[Job %s] Không thể xác nhận Gmail API URL assignment đã ở trạng thái kết thúc hay chưa", job_id)
             return False
     if email_source in {"otpmail", "bamboommo"}:
         # OTPGmail cancellation is handled by release_email_if_unconsumed;
@@ -1439,13 +1440,13 @@ def _queue_twofa_auto_requeue(job_id: int) -> dict | None:
     result = retry_job(job_id)
     if result.get("ok") and result.get("created"):
         logger.warning(
-            "[Job %s] 2FA 未完成但账号已保存，已自动入队补做任务 #%s",
+            "[Job %s] 2FA chưa hoàn tất nhưng đã lưu tài khoản，đã tự động xếp hàng tác vụ hoàn tất #%s",
             job_id,
             (result.get("job") or {}).get("id"),
         )
     elif not result.get("ok"):
         logger.warning(
-            "[Job %s] 2FA 自动补做未入队: %s",
+            "[Job %s] 2FA Chưa xếp hàng tác vụ hoàn tất tự động: %s",
             job_id,
             str(result.get("error") or "unknown")[:180],
         )
@@ -1484,7 +1485,7 @@ def _run_one_job(job_id: int, log_file: str) -> None:
     """单任务入口（线程池里跑这个）。"""
     log_logger = logging.getLogger(__name__)
     if not _activate_job(job_id):
-        log_logger.info(f"[Job {job_id}] 被维护屏障阻止，跳过执行")
+        log_logger.info(f"[Job {job_id}] Bị chặn do bảo trì，bỏ qua thực thi")
         _notify_sub2api_automation_job(job_id)
         return
 
@@ -1493,12 +1494,12 @@ def _run_one_job(job_id: int, log_file: str) -> None:
     # 因为 Future 已经 submit 进线程池无法撤回，只能在真正执行前自检一下，跳过 cancelled 的。
     current = db.get_job(job_id)
     if not current:
-        log_logger.info(f"[Job {job_id}] 任务记录已删除，跳过执行")
+        log_logger.info(f"[Job {job_id}] Bản ghi tác vụ đã bị xóa，bỏ qua thực thi")
         _deactivate_job(job_id)
         _notify_sub2api_automation_job(job_id)
         return
     if current.get("status") == "cancelled":
-        log_logger.info(f"[Job {job_id}] 已被用户取消，跳过执行")
+        log_logger.info(f"[Job {job_id}] Người dùng đã hủy，bỏ qua thực thi")
         _deactivate_job(job_id)
         _notify_sub2api_automation_job(job_id)
         return
@@ -1509,7 +1510,7 @@ def _run_one_job(job_id: int, log_file: str) -> None:
             error="本地测试功能已移除",
             completed_at=_local_now().isoformat(timespec="seconds"),
         )
-        log_logger.info(f"[Job {job_id}] 已取消已移除的本地测试任务")
+        log_logger.info(f"[Job {job_id}] Đã hủy tác vụ kiểm thử cục bộ không còn được hỗ trợ")
         _deactivate_job(job_id)
         _notify_sub2api_automation_job(job_id)
         return
@@ -1522,7 +1523,7 @@ def _run_one_job(job_id: int, log_file: str) -> None:
     try:
         with _JobLogContext(log_file):
             from main import run_registration
-            log_logger.info(f"[Job {job_id}] 开始注册任务")
+            log_logger.info(f"[Job {job_id}] Bắt đầu tác vụ đăng ký")
             email, name, birthday = _prepare_registration_args(job_id=job_id)
             provider_context = dict(current.get("provider_context") or {})
             from core.email_provider import normalize_email_source
@@ -1578,7 +1579,7 @@ def _run_one_job(job_id: int, log_file: str) -> None:
                     error="用户手动停止",
                     completed_at=_local_now().isoformat(timespec="seconds"),
                 )
-                log_logger.warning(f"[Job {job_id}] 已按用户请求停止")
+                log_logger.warning(f"[Job {job_id}] Đã dừng theo yêu cầu của người dùng")
                 return
             if isinstance(result, dict) and result.get("success"):
                 try:
@@ -1603,7 +1604,7 @@ def _run_one_job(job_id: int, log_file: str) -> None:
                     network_identity=result.get("network_identity"),
                     completed_at=_local_now().isoformat(timespec="seconds"),
                 )
-                log_logger.info(f"[Job {job_id}] 成功: {result.get('email')}")
+                log_logger.info(f"[Job {job_id}] Thành công: {result.get('email')}")
                 # NordVPN auto IP rotation counter
                 try:
                     from core.nordvpn_cli import notify_registration_success
@@ -1611,12 +1612,12 @@ def _run_one_job(job_id: int, log_file: str) -> None:
                         global _rotation_pending
                         _rotation_pending = True
                         log_logger.info(
-                            "[Job %d] 已标记 rotation pending；当前任务退出后关闭新任务 gate",
+                            "[Job %d] Đã đánh dấu rotation pending；sẽ chặn tác vụ mới sau khi tác vụ hiện tại kết thúc qua gate",
                             job_id,
                         )
                 except Exception:
                     log_logger.debug(
-                        "[Job %d] NordVPN 轮换检查跳过",
+                        "[Job %d] NordVPN Đã bỏ qua kiểm tra luân chuyển",
                         job_id, exc_info=True,
                     )
             else:
@@ -1661,7 +1662,7 @@ def _run_one_job(job_id: int, log_file: str) -> None:
                 elif email_to_handle:
                     _consume_recoverable_twofa_assignment(email_to_handle, str(err))
                     log_logger.info(
-                        "[Job %s] 账号已持久化为 2FA 可恢复状态，已消费本次 alias 并释放 lane: account_id=%s",
+                        "[Job %s] Đã lưu tài khoản ở trạng thái có thể hoàn tất 2FA sau khi khôi phục，đã ghi nhận sử dụng alias lần này và giải phóng lane: account_id=%s",
                         job_id,
                         (result or {}).get("account_id"),
                     )
@@ -1669,7 +1670,7 @@ def _run_one_job(job_id: int, log_file: str) -> None:
                     _queue_twofa_auto_requeue(job_id)
                 elif _registration_cleanup_allows_retry(job_id, alias_discarded):
                     _queue_transient_registration_retry(job_id, err)
-                log_logger.error(f"[Job {job_id}] 失败: {err}")
+                log_logger.error(f"[Job {job_id}] Thất bại: {err}")
     except StopRequested as exc:
         linked_account = _account_for_job(db.get_job(job_id) or {})
         recoverable_twofa = bool(
@@ -1680,7 +1681,7 @@ def _run_one_job(job_id: int, log_file: str) -> None:
             _release_unconsumed_job_email(email, str(exc))
         elif email:
             _consume_recoverable_twofa_assignment(email, str(exc))
-        log_logger.warning(f"[Job {job_id}] 已停止: {exc}")
+        log_logger.warning(f"[Job {job_id}] Đã dừng: {exc}")
         db.update_job(
             job_id,
             status="stopped",
@@ -1710,7 +1711,7 @@ def _run_one_job(job_id: int, log_file: str) -> None:
         elif email:
             _consume_recoverable_twofa_assignment(email, err_text)
         if is_stop_requested(job_id):
-            log_logger.warning(f"[Job {job_id}] 停止中捕获异常，按停止处理: {type(exc).__name__}: {exc}")
+            log_logger.warning(f"[Job {job_id}] Bắt gặp ngoại lệ khi đang dừng，xử lý như yêu cầu dừng: {type(exc).__name__}: {exc}")
             db.update_job(
                 job_id,
                 status="stopped",
@@ -1720,7 +1721,7 @@ def _run_one_job(job_id: int, log_file: str) -> None:
                 completed_at=_local_now().isoformat(timespec="seconds"),
             )
             return
-        log_logger.exception(f"[Job {job_id}] 异常")
+        log_logger.exception(f"[Job {job_id}] Ngoại lệ")
         db.update_job(
             job_id,
             status="failed",
@@ -1791,6 +1792,8 @@ def _run_twofa_retry_job(
     email: str,
     account_id: int,
     proxy_lane_id: int | None = None,
+    expected_generation: object = _TWOFA_GENERATION_UNSET,
+    expected_credential_generation: object = _TWOFA_GENERATION_UNSET,
 ) -> None:
     """重新登录已有账号并补做 2FA，不进入完整注册流程。"""
     if not _activate_job(job_id):
@@ -1804,10 +1807,26 @@ def _run_twofa_retry_job(
         account = db.get_account(account_id)
         if not account:
             raise RuntimeError("目标账号不存在，无法补做 2FA")
+        if str(account.get("email") or "").strip().casefold() != email.strip().casefold():
+            raise RuntimeError("目标账号邮箱已变化，无法补做 2FA")
+        retry_kwargs = {"proxy_lane_id": proxy_lane_id}
+        if expected_generation is not _TWOFA_GENERATION_UNSET:
+            retry_kwargs["expected_generation"] = expected_generation
+        if expected_credential_generation is not _TWOFA_GENERATION_UNSET:
+            retry_kwargs["expected_credential_generation"] = expected_credential_generation
         with _JobLogContext(log_file):
-            result = _run_configured_twofa_retry(account, proxy_lane_id=proxy_lane_id)
+            result = _run_configured_twofa_retry(account, **retry_kwargs)
         now_iso = _local_now().isoformat(timespec="seconds")
-        if is_stop_requested(job_id):
+        if result.get("partial_success"):
+            db.update_job(
+                job_id,
+                status="partial_success",
+                email=email,
+                account_id=account_id,
+                error=str(result.get("message") or "2FA 已保存，但本地导出或最终确认失败，请人工核对")[:500],
+                completed_at=now_iso,
+            )
+        elif is_stop_requested(job_id):
             db.update_job(
                 job_id,
                 status="stopped",
@@ -1833,16 +1852,16 @@ def _run_twofa_retry_job(
                 error=str(result.get("message") or "2FA 补做失败")[:500],
                 completed_at=now_iso,
             )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - keep job state terminal without leaking exception details.
         db.update_job(
             job_id,
             status="failed",
             email=email,
             account_id=account_id,
-            error=f"{type(exc).__name__}: {exc}"[:500],
+            error=f"2FA retry job failed ({type(exc).__name__}); manual review required",
             completed_at=_local_now().isoformat(timespec="seconds"),
         )
-        logger.exception("[Job %s] 2FA 补做异常", job_id)
+        logger.error("[Job %s] 2FA retry job failed: %s", job_id, type(exc).__name__)
     finally:
         _deactivate_job(job_id)
 
@@ -1881,9 +1900,9 @@ def _run_codex_retry_job(
         ).strip().lower()
         if registration_driver_uses_live_browser(registration_driver):
             reason = (
-                f"旧的 registration_auto_free 自动 Codex OAuth 任务来自 {registration_driver} 注册，"
-                "没有注册 browser 可复用，已跳过，禁止另起浏览器；"
-                "新注册必须由 registration worker 同步执行"
+                f"Tác vụ Codex OAuth registration_auto_free cũ đến từ đăng ký {registration_driver}, "
+                "không có browser đăng ký để dùng lại; đã bỏ qua, không mở browser khác; "
+                "Đăng ký mới phải được thực thi đồng bộ bởi registration worker"
             )
             db.update_account_codex_status(email, "skipped", reason)
             db.update_job(
@@ -1947,7 +1966,7 @@ def _run_codex_retry_job(
             completed_at=_local_now().isoformat(timespec="seconds"),
         )
         codex_retry_service.release(email)
-        logger.exception("[Job %s] Codex 补跑异常", job_id)
+        logger.exception("[Job %s] Codex gặp lỗi khi chạy bổ sung", job_id)
     finally:
         _deactivate_job(job_id)
         _notify_sub2api_automation_job(job_id)
@@ -2041,7 +2060,7 @@ def submit_codex_retry_for_account(
                 completed_at=_local_now().isoformat(timespec="seconds"),
             )
         db.update_account_codex_status(email, "failed", f"队列提交失败：{type(exc).__name__}: {exc}"[:500])
-        logger.exception("[Service] 自动 Codex 补跑任务提交失败: %s", email)
+        logger.exception("[Service] Không gửi được tác vụ Codex chạy bổ sung tự động: %s", email)
         return {"accepted": False, "busy": False, "error": f"队列提交失败：{type(exc).__name__}: {exc}"[:500]}
 
     return {
@@ -2259,7 +2278,7 @@ def submit_registration(
                         error=f"队列提交失败：{type(exc).__name__}: {exc}"[:500],
                         completed_at=_local_now().isoformat(timespec="seconds"),
                     )
-                    logger.exception("[Service] 注册任务 #%s 提交线程池失败", job["id"])
+                    logger.exception("[Service] Không gửi được tác vụ đăng ký #%s vào nhóm luồng", job["id"])
             jobs.append(db.get_job(int(job["id"])) or job)
         if gmail_api_url_lane_count:
             for lane_id, lane_job_list in enumerate(lane_jobs):
@@ -2275,10 +2294,10 @@ def submit_registration(
                             completed_at=_local_now().isoformat(timespec="seconds"),
                         )
                     logger.exception(
-                        "[Service] Gmail API URL lane %s 提交线程池失败",
+                        "[Service] Gmail API URL lane %s không được gửi vào nhóm luồng",
                         lane_id,
                     )
-    logger.info(f"[Service] 已提交 {count} 个注册任务，源={email_source}，workers={effective_workers}")
+    logger.info(f"[Service] Đã gửi {count} tác vụ đăng ký，nguồn={email_source}，workers={effective_workers}")
     return jobs
 
 
@@ -2306,19 +2325,25 @@ def _run_configured_twofa_retry(
     account: dict,
     *,
     proxy_lane_id: int | None = None,
+    expected_generation: object = _TWOFA_GENERATION_UNSET,
+    expected_credential_generation: object = _TWOFA_GENERATION_UNSET,
 ) -> dict:
     """Run the shared reactive 2FA flow for a supported browser provider."""
     driver = _configured_twofa_retry_driver()
     if is_live_browser_driver(driver):
         from core.browser_twofa_retry import run_twofa_retry
 
-        if proxy_lane_id is None:
-            return run_twofa_retry(account)
-        return run_twofa_retry(
-            account,
-            proxy_lane_id=proxy_lane_id,
-            lease_owner_id=f"twofa-retry-job:{account.get('id')}",
-        )
+        retry_kwargs = {}
+        if proxy_lane_id is not None:
+            retry_kwargs.update(
+                proxy_lane_id=proxy_lane_id,
+                lease_owner_id=f"twofa-retry-job:{account.get('id')}",
+            )
+        if expected_generation is not _TWOFA_GENERATION_UNSET:
+            retry_kwargs["expected_generation"] = expected_generation
+        if expected_credential_generation is not _TWOFA_GENERATION_UNSET:
+            retry_kwargs["expected_credential_generation"] = expected_credential_generation
+        return run_twofa_retry(account, **retry_kwargs)
     return {
         "ok": False,
         "status": "failed",
@@ -2501,7 +2526,8 @@ def retry_job(
             "codex": CODEX_RETRY_PROXY_SCOPE,
             "2fa": TWOFA_RETRY_PROXY_SCOPE,
         }.get(action, REGISTRATION_PROXY_SCOPE)
-        prepare_rotating_proxy_lanes(1, scope=retry_scope)
+        if action != "2fa":
+            prepare_rotating_proxy_lanes(1, scope=retry_scope)
         with _executor_lock:
             executor = get_executor(max_workers=effective_workers)
             if action == "codex":
@@ -2522,6 +2548,8 @@ def retry_job(
                     email,
                     int(account_id),
                     proxy_lane_id,
+                    account.get("twofa_generation"),
+                    account.get("credential_generation"),
                 )
             else:
                 executor.submit(_run_one_job, job["id"], job["log_file"])
@@ -2535,7 +2563,7 @@ def retry_job(
             error=f"队列提交失败：{type(exc).__name__}: {exc}"[:500],
             completed_at=_local_now().isoformat(timespec="seconds"),
         )
-        logger.exception("[Service] 重试任务 #%s 提交线程池失败", job["id"])
+        logger.exception("[Service] Không gửi được tác vụ thử lại #%s vào nhóm luồng", job["id"])
         return {"ok": False, "error": "重试任务创建成功，但提交执行失败", "status": 500, "job": db.get_job(int(job["id"]))}
 
     return {
@@ -2638,7 +2666,7 @@ def cancel_pending_jobs() -> int:
                 error="用户手动取消",
             )
             cancelled += 1
-    logger.info(f"[Service] 已取消 {cancelled} 个排队任务")
+    logger.info(f"[Service] Đã hủy {cancelled} tác vụ đang xếp hàng")
     return cancelled
 
 
@@ -2653,7 +2681,7 @@ def request_stop_job(job_id: int) -> dict:
         db.update_job(job_id, status="cancelled", completed_at=now_iso, error="用户手动停止/取消排队")
         _append_job_log(
             job_id,
-            "用户手动停止：任务尚未运行，已取消排队。",
+            "Người dùng dừng thủ công: tác vụ chưa chạy và đã được hủy khỏi hàng đợi.",
             marker="manual-stop",
         )
         return {"ok": True, "message": "排队任务已取消", "job_id": job_id, "state": "cancelled"}
@@ -2683,18 +2711,18 @@ def request_stop_job(job_id: int) -> dict:
             )
             _append_job_log(
                 job_id,
-                "用户手动停止：未找到运行中的任务实例，已直接标记为已停止。",
+                "Người dùng dừng thủ công: không tìm thấy phiên bản tác vụ đang chạy, đã đánh dấu dừng trực tiếp.",
                 marker="manual-stop",
             )
-            logger.warning("[Service] 用户停止任务 #%s：任务实例不存在，已直接标记 stopped", job_id)
+            logger.warning("[Service] Người dùng dừng tác vụ #%s：không còn phiên bản tác vụ đang chạy，đã trực tiếp đánh dấu stopped", job_id)
             return {"ok": True, "message": "任务实例不存在，已直接标记为已停止", "job_id": job_id, "state": "stopped"}
         db.update_job(job_id, status="stopping", error="用户手动停止中")
         _append_job_log(
             job_id,
-            "用户手动停止：已发送停止信号，任务会在当前步骤检查点退出。",
+            "Người dùng dừng thủ công: đã gửi tín hiệu dừng; tác vụ sẽ thoát tại điểm kiểm tra của bước hiện tại.",
             marker="manual-stop",
         )
-        logger.warning("[Service] 用户请求停止任务 #%s", job_id)
+        logger.warning("[Service] Người dùng yêu cầu dừng tác vụ #%s", job_id)
         return {"ok": True, "message": "已发送停止信号", "job_id": job_id, "state": "stopping"}
     return {"ok": False, "error": f"当前状态不支持停止：{status}", "status": 409}
 

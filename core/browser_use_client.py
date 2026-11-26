@@ -137,7 +137,7 @@ class BrowserUseClient:
         if not connect_url:
             raise RuntimeError(f"Browser Use create browser 响应缺少 cdpUrl: {data}")
         logger.info(
-            "[BrowserUse] 已创建 custom proxy browser session: host=%s port=%s profileId=%s",
+            "[BrowserUse] Đã tạo custom proxy browser session: host=%s port=%s profileId=%s",
             payload["customProxy"].get("host"),
             payload["customProxy"].get("port"),
             profile_id or "-",

@@ -104,8 +104,8 @@ def _with_net_retry(label: str, fn):
                 break
             backoff = _NET_BACKOFF_BASE ** (attempt - 1)
             logger.warning(
-                f"[Codex] {label} 临时性网络错误 ({type(exc).__name__}: {str(exc)[:120]})，"
-                f"{backoff:.1f}s 后重试 (尝试 {attempt}/{_NET_MAX_ATTEMPTS})..."
+                f"[Codex] {label} gặp lỗi mạng tạm thời ({type(exc).__name__}: {str(exc)[:120]})，"
+                f"{backoff:.1f}s rồi thử lại (lần thử {attempt}/{_NET_MAX_ATTEMPTS})..."
             )
             time.sleep(backoff)
     raise last_exc if last_exc else RuntimeError(f"[Codex] {label} 重试耗尽但无异常记录")
@@ -377,7 +377,7 @@ def _request_sub2_authorize_url() -> dict:
     """从 sub2 生成 Codex OAuth 授权地址；本地不生成 PKCE。"""
     from config import sub2api as _sub2_cfg
     path = str(getattr(_sub2_cfg, "SUB2_CODEX_AUTH_URL_PATH", "/api/v1/admin/openai/generate-auth-url") or "/api/v1/admin/openai/generate-auth-url")
-    logger.info("[Codex][sub2] 正在通过 sub2 接口生成授权地址...")
+    logger.info("[Codex][sub2] Đang dùng sub2 để tạo URL cấp quyền qua API...")
     payload = _sub2_codex_request_json("POST", path, {})
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     auth_url = _first_non_empty(
@@ -397,9 +397,9 @@ def _request_sub2_authorize_url() -> dict:
         raise RuntimeError(f"[Codex][sub2] sub2 未返回有效 auth_url: {payload}")
     if not state:
         raise RuntimeError("[Codex][sub2] 授权地址缺少 state")
-    logger.info("[Codex][sub2] 已获取授权地址")
+    logger.info("[Codex][sub2] Đã lấy URL cấp quyền")
     if not session_id:
-        logger.warning("[Codex][sub2] 授权地址响应缺少 session_id，后续 exchange-code 可能失败")
+        logger.warning("[Codex][sub2] Phản hồi chứa URL cấp quyền thiếu session_id，bước exchange-code có thể không thành công")
     return {"auth_url": auth_url, "state": state, "session_id": session_id, "origin": _sub2_codex_base(), "raw": payload}
 
 
@@ -439,7 +439,7 @@ def _apply_sub2_model_mapping(payload: dict, model_mapping: dict[str, str]) -> N
     """把 OAuth 创建后的模型映射补写到 sub2api 账号。"""
     account_id = _sub2_account_id(payload)
     if not account_id:
-        logger.warning("[Codex][sub2] 账号已创建，但响应没有 account id，无法设置模型映射")
+        logger.warning("[Codex][sub2] Đã tạo tài khoản，nhưng phản hồi không có account id，không thể thiết lập ánh xạ mô hình")
         return
     update_path = f"/api/v1/admin/accounts/{account_id}"
     _sub2_codex_request_json(
@@ -447,7 +447,7 @@ def _apply_sub2_model_mapping(payload: dict, model_mapping: dict[str, str]) -> N
         update_path,
         {"credentials": {"model_mapping": model_mapping}},
     )
-    logger.info("[Codex][sub2] 已为账号 %s 设置模型映射: %s", account_id, ", ".join(model_mapping))
+    logger.info("[Codex][sub2] Đã thiết lập cho tài khoản %s phần ánh xạ mô hình: %s", account_id, ", ".join(model_mapping))
 
 
 def _submit_sub2_callback(callback_url: str, *, session_id: str = "", redirect_uri: str = "") -> dict:
@@ -514,23 +514,23 @@ def _submit_sub2_callback(callback_url: str, *, session_id: str = "", redirect_u
     last_exc = None
     for attempt in range(1, max_attempts + 1):
         try:
-            logger.info("[Codex][sub2] 正在上传 OAuth callback（第 %s/%s 次）...", attempt, max_attempts)
+            logger.info("[Codex][sub2] Đang tải lên OAuth callback（lần thử %s/%s hiện tại）...", attempt, max_attempts)
             payload = _sub2_codex_request_json("POST", path, body, extra_headers=extra_headers)
             if mode in {"create_from_oauth", "create-from-oauth", "create_oauth_account"} and model_mapping:
                 try:
                     _apply_sub2_model_mapping(payload, model_mapping)
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("[Codex][sub2] 账号已创建，但模型映射设置失败: %s", exc)
-            logger.info("[Codex][sub2] callback 已上传并处理完成（第 %s 次成功）响应=%s", attempt, _summarize_sub2_response(payload))
+                    logger.warning("[Codex][sub2] Đã tạo tài khoản，nhưng không thiết lập được ánh xạ mô hình: %s", exc)
+            logger.info("[Codex][sub2] callback đã được tải lên và xử lý xong（lần %s thành công） phản hồi=%s", attempt, _summarize_sub2_response(payload))
             return payload
         except Exception as exc:
             last_exc = exc
             retryable = _is_cpa_callback_retryable(exc)
             if attempt >= max_attempts or not retryable:
-                logger.warning("[Codex][sub2] callback 上传失败且不再重试：attempt=%s/%s retryable=%s error=%s", attempt, max_attempts, retryable, exc)
+                logger.warning("[Codex][sub2] callback tải lên không thành công và sẽ không thử lại：attempt=%s/%s retryable=%s error=%s", attempt, max_attempts, retryable, exc)
                 raise
             delay = base_delay * attempt
-            logger.warning("[Codex][sub2] callback 上传失败，将在 %.1fs 后重试：attempt=%s/%s error=%s", delay, attempt, max_attempts, exc)
+            logger.warning("[Codex][sub2] callback tải lên không thành công，chờ %.1fs rồi thử lại：attempt=%s/%s error=%s", delay, attempt, max_attempts, exc)
             time.sleep(delay)
     raise RuntimeError(f"[Codex][sub2] callback 上传失败：{last_exc}")
 
@@ -674,7 +674,7 @@ def _extract_state_from_auth_url(auth_url: str) -> str:
 
 def _request_cpa_authorize_url() -> dict:
     """从 CPA 生成 Codex OAuth 授权地址；本地不生成 PKCE。"""
-    logger.info("[Codex][CPA] 正在通过 CPA 管理接口生成授权地址...")
+    logger.info("[Codex][CPA] Đang dùng CPA để tạo URL cấp quyền qua API quản lý...")
     payload = _cpa_request_json("GET", "/v0/management/codex-auth-url")
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     auth_url = _first_non_empty(
@@ -698,7 +698,7 @@ def _request_cpa_authorize_url() -> dict:
         raise RuntimeError(f"[Codex][CPA] CPA 未返回有效 auth_url: {payload}")
     if not state:
         raise RuntimeError("[Codex][CPA] CPA 授权地址缺少 state")
-    logger.info("[Codex][CPA] 已获取授权地址")
+    logger.info("[Codex][CPA] Đã lấy URL cấp quyền")
     return {
         "auth_url": auth_url,
         "state": state,
@@ -752,24 +752,24 @@ def _submit_cpa_callback(callback_url: str) -> dict:
     for attempt in range(1, max_attempts + 1):
         try:
             logger.info(
-                "[Codex][CPA] 正在提交 OAuth callback 给 CPA（第 %s/%s 次）... callback=%s",
+                "[Codex][CPA] Đang gửi OAuth callback đến CPA（lần thử %s/%s hiện tại）... callback=%s",
                 attempt, max_attempts, str(callback_url or "")
             )
             payload = _cpa_request_json("POST", "/v0/management/oauth-callback", body)
-            logger.info("[Codex][CPA] callback 已提交（第 %s 次成功）", attempt)
+            logger.info("[Codex][CPA] callback đã được gửi（lần %s thành công）", attempt)
             return payload
         except Exception as exc:
             last_exc = exc
             retryable = _is_cpa_callback_retryable(exc)
             if attempt >= max_attempts or not retryable:
                 logger.warning(
-                    "[Codex][CPA] callback 提交失败且不再重试：attempt=%s/%s retryable=%s error=%s",
+                    "[Codex][CPA] callback gửi không thành công và sẽ không thử lại：attempt=%s/%s retryable=%s error=%s",
                     attempt, max_attempts, retryable, exc
                 )
                 raise
             delay = base_delay * attempt
             logger.warning(
-                "[Codex][CPA] callback 提交失败，将在 %.1fs 后重试：attempt=%s/%s error=%s",
+                "[Codex][CPA] callback gửi không thành công，chờ %.1fs rồi thử lại：attempt=%s/%s error=%s",
                 delay, attempt, max_attempts, exc
             )
             time.sleep(delay)
@@ -907,8 +907,8 @@ def _bootstrap_authorize(
         auth_url = _build_authorize_url(state, code_challenge, prompt="login")
     auth_url = _ensure_oai_context_url(auth_url, session)
     headers = session.get_auth_navigate_headers(referer="https://chatgpt.com/")
-    logger.info("[Codex] 跟随 Codex authorize URL 建立会话...")
-    logger.info("[Codex] 已获取授权地址")
+    logger.info("[Codex] Truy cập Codex authorize URL để tạo phiên...")
+    logger.info("[Codex] Đã lấy URL cấp quyền")
     resp = _with_net_retry(
         "bootstrap authorize",
         lambda: session.get(auth_url, headers=headers, allow_redirects=True),
@@ -973,13 +973,13 @@ def _submit_email_otp(session: BrowserSession, code: str) -> None:
                 error_code=body_error_code,
             )
         logger.warning(
-            "[Codex] 邮箱 OTP 请求失败 status=%s",
+            "[Codex] Yêu cầu mã email OTP không thành công status=%s",
             resp.status_code,
         )
         raise RuntimeError(
             f"[Codex] 邮箱 OTP 验证失败 status={resp.status_code}"
         )
-    logger.info("[Codex] 邮箱 OTP 验证通过")
+    logger.info("[Codex] Mã email OTP đã được xác minh")
 
 
 # ============================================================
@@ -996,7 +996,7 @@ def _sleep_before_phone_retry(attempt: int, max_retries: int, *, prefix: str = "
     if attempt >= max_retries:
         return
     seconds = random.uniform(3.0, 8.0)
-    logger.info(f"{prefix} 换号前随机等待 {seconds:.1f} 秒")
+    logger.info(f"{prefix} Chờ ngẫu nhiên trước khi đổi số {seconds:.1f} giây")
     time.sleep(seconds)
 
 
@@ -1024,8 +1024,8 @@ def _do_phone_verification(session: BrowserSession) -> None:
                     lane_key=sms_provider.default_lane_key(),
                 )
                 logger.info(
-                    f"[Codex] 手机验证尝试 {attempt}/{max_retries}，"
-                    f"provider={provider}, activation_id={activation_id}, 号码=+{phone}"
+                    f"[Codex] Lần xác minh số điện thoại {attempt}/{max_retries}，"
+                    f"provider={provider}, activation_id={activation_id}, số điện thoại=+{phone}"
                 )
 
                 # 发短信
@@ -1040,8 +1040,8 @@ def _do_phone_verification(session: BrowserSession) -> None:
                 if send_resp.status_code not in (200, 204) or send_reason:
                     # 号码无效 / 无法发送 / WhatsApp 通道 / 限流等 → 释放当前号并换号。
                     logger.warning(
-                        f"[Codex] add-phone/send 未成功 reason={send_reason or 'unknown'}, "
-                        f"status={send_resp.status_code}: {send_text[:240]}，换号重试"
+                        f"[Codex] add-phone/send không thành công reason={send_reason or 'unknown'}, "
+                        f"status={send_resp.status_code}: {send_text[:240]}，đổi số rồi thử lại"
                     )
                     sms_provider.cancel(activation_id, http, reason=send_reason or "send_rejected")
                     _sleep_before_phone_retry(attempt, max_retries)
@@ -1054,12 +1054,12 @@ def _do_phone_verification(session: BrowserSession) -> None:
                 # 最长等待 SMS_CODE_WAIT；超时立即取消当前号并换号。
                 try:
                     logger.info(
-                        f"[Codex] 短信已发送，开始轮询验证码 activation_id={activation_id}, "
+                        f"[Codex] Đã gửi SMS，bắt đầu dò mã xác minh activation_id={activation_id}, "
                         f"wait={_cfg.SMS_CODE_WAIT}s, interval={_cfg.SMS_POLL_INTERVAL}s"
                     )
                     sms_code = sms_provider.wait_for_sms_code(activation_id, http)
                 except sms_provider.SmsCodeTimeout:
-                    logger.warning(f"[Codex] 号码 +{phone} 在 {_cfg.SMS_CODE_WAIT}s 内未收到短信，取消换号")
+                    logger.warning(f"[Codex] Số +{phone} trong vòng {_cfg.SMS_CODE_WAIT}s vẫn chưa nhận được SMS，hủy số này và đổi số")
                     sms_provider.cancel(activation_id, http, reason="sms_timeout")
                     _sleep_before_phone_retry(attempt, max_retries)
                     continue
@@ -1075,8 +1075,8 @@ def _do_phone_verification(session: BrowserSession) -> None:
                     val_text = _response_text(val_resp)
                     val_reason = _phone_failure_reason(val_text, val_resp.status_code) or 'code_rejected'
                     logger.warning(
-                        f"[Codex] phone-otp/validate 失败 reason={val_reason}, status={val_resp.status_code}: "
-                        f"{val_text[:240]}，换号重试"
+                        f"[Codex] phone-otp/validate không thành công reason={val_reason}, status={val_resp.status_code}: "
+                        f"{val_text[:240]}，đổi số rồi thử lại"
                     )
                     sms_provider.cancel(activation_id, http, reason=val_reason)
                     _sleep_before_phone_retry(attempt, max_retries)
@@ -1084,7 +1084,7 @@ def _do_phone_verification(session: BrowserSession) -> None:
 
                 # 成功
                 sms_provider.complete(activation_id, http)
-                logger.info("[Codex] 手机号验证通过")
+                logger.info("[Codex] Đã xác minh số điện thoại")
                 return
 
             except sms_provider.SmsNoBalanceError:
@@ -1092,7 +1092,7 @@ def _do_phone_verification(session: BrowserSession) -> None:
                 raise
             except sms_provider.SmsProviderError as exc:
                 last_err = exc
-                logger.warning(f"[Codex] 接码尝试 {attempt} 失败：{exc}")
+                logger.warning(f"[Codex] Lần lấy mã {attempt} không thành công：{exc}")
                 if activation_id:
                     sms_provider.cancel(activation_id, http, reason=str(exc)[:120])
                 _sleep_before_phone_retry(attempt, max_retries)
@@ -1233,7 +1233,7 @@ def exchange_codex_token(session: BrowserSession, code: str, code_verifier: str)
     base.update(headers)
     headers = base
 
-    logger.info("[Codex] 用 authorization code 换 token...")
+    logger.info("[Codex] Dùng authorization code để đổi lấy token...")
     resp = session.post(_cfg.CODEX_TOKEN_URL, headers=headers, data=urlencode(data))
     http_status = resp.status_code
     if http_status != 200:
@@ -1243,7 +1243,7 @@ def exchange_codex_token(session: BrowserSession, code: str, code_verifier: str)
     token_resp = resp.json()
     if not token_resp.get("access_token"):
         raise RuntimeError("[Codex] token response missing access_token")
-    logger.info("[Codex] 换 token 成功，expires_in=%s", token_resp.get("expires_in"))
+    logger.info("[Codex] Đã đổi lấy token thành công，expires_in=%s", token_resp.get("expires_in"))
     return token_resp
 
 
@@ -1261,7 +1261,7 @@ def _parse_id_token(id_token: str) -> dict:
             return {}
         claims = _decode_jwt_segment(parts[1])
     except Exception as exc:  # noqa: BLE001
-        logger.warning(f"[Codex] id_token 解析失败: {exc}")
+        logger.warning(f"[Codex] id_token không phân tích được: {exc}")
         return {}
 
     auth_claim = claims.get("https://api.openai.com/auth", {}) or {}
@@ -1731,7 +1731,7 @@ def _run_codex_oauth_impl(
 
     session = BrowserSession(proxy=proxy, fingerprint_seed=f"account:{email.lower()}")
     try:
-        logger.info(f"[Codex] 开始授权（全新 session）：{email}")
+        logger.info(f"[Codex] Bắt đầu cấp quyền（dùng phiên mới  session）：{email}")
 
         # 1. 授权地址
         #    默认由 CPA 生成（本地不生成 PKCE/state）；local 模式保留旧代码用于兼容。
@@ -1744,16 +1744,16 @@ def _run_codex_oauth_impl(
             cpa_auth = _request_cpa_authorize_url()
             state = cpa_auth["state"]
             auth_url = cpa_auth["auth_url"]
-            logger.info(f"[Codex] 当前使用 CPA 授权地址: {auth_url}")
+            logger.info(f"[Codex] Đang dùng CPA làm nguồn URL cấp quyền: {auth_url}")
         elif auth_source == "sub2":
             sub2_auth = _request_sub2_authorize_url()
             state = sub2_auth["state"]
             auth_url = sub2_auth["auth_url"]
-            logger.info(f"[Codex] 当前使用 sub2 授权地址: {auth_url}")
+            logger.info(f"[Codex] Đang dùng sub2 làm nguồn URL cấp quyền: {auth_url}")
         elif auth_source == "local":
             code_verifier, code_challenge = _generate_pkce()
             state = _generate_state()
-            logger.info("[Codex] 当前使用本地 PKCE 生成授权地址，完整 URL 将在 bootstrap 阶段输出")
+            logger.info("[Codex] Đang dùng PKCE cục bộ để tạo URL cấp quyền，đầy đủ URL sẽ được ghi ở bước bootstrap  khởi tạo")
         else:
             raise RuntimeError(f"[Codex] 不支持的 CODEX_AUTH_URL_SOURCE={auth_source!r}")
 
@@ -1774,7 +1774,7 @@ def _run_codex_oauth_impl(
         email_otp = None
         max_email_otp_attempts = 3
         for email_otp_attempt in range(1, max_email_otp_attempts + 1):
-            logger.info(f"[Codex] 等待邮箱 OTP：{email}（第 {email_otp_attempt}/{max_email_otp_attempts} 次）")
+            logger.info(f"[Codex] Đang chờ email chứa mã OTP：{email}（lần thử {email_otp_attempt}/{max_email_otp_attempts} hiện tại）")
             try:
                 email_otp = otp_provider(email, after_ts=otp_after_ts)
                 break
@@ -1782,7 +1782,7 @@ def _run_codex_oauth_impl(
                 if email_otp_attempt >= max_email_otp_attempts:
                     raise
                 logger.warning(
-                    "[Codex] 一直未收到邮箱 OTP，重新提交邮箱触发重发后继续等待（下一轮 %s/%s）：%s: %s",
+                    "[Codex] Vẫn chưa nhận được email chứa mã OTP，gửi lại địa chỉ email để yêu cầu mã mới rồi tiếp tục chờ（lượt tiếp theo %s/%s）：%s: %s",
                     email_otp_attempt + 1,
                     max_email_otp_attempts,
                     type(exc).__name__,
@@ -1791,7 +1791,7 @@ def _run_codex_oauth_impl(
                 otp_after_ts = time.time()
                 _submit_email(session, email)
                 human_delay("api")
-        logger.info("[Codex] 邮箱 OTP 已收到")
+        logger.info("[Codex] Đã nhận mã OTP qua email")
         human_delay("otp_input")
         _submit_email_otp(session, email_otp)
         human_delay("api")
@@ -1803,7 +1803,7 @@ def _run_codex_oauth_impl(
         # 6. 选 workspace → 拿 callback code
         callback_url = _select_workspace_and_get_callback(session, state)
         code = _extract_code(callback_url, state)
-        logger.info("[Codex] 已获取 authorization code")
+        logger.info("[Codex] Đã lấy authorization code")
 
         from core.codex_callback_finalizer import finish_codex_callback
 
@@ -1834,7 +1834,7 @@ def _run_codex_oauth_impl(
     except Exception as exc:
         if _is_cpa_callback_reauth_error(exc) and _cpa_reauth_round < 2:
             logger.warning(
-                "[Codex][CPA] callback 返回 Timeout waiting for OAuth callback，重新开启第 %s/2 轮 Codex 授权：%s",
+                "[Codex][CPA] callback trả về Timeout waiting for OAuth callback，bắt đầu lại lượt %s/2 cấp quyền cho Codex từ đầu：%s",
                 _cpa_reauth_round + 1, email,
             )
             return run_codex_oauth(
@@ -1847,8 +1847,8 @@ def _run_codex_oauth_impl(
                 fresh_browser_profile=fresh_browser_profile,
                 _cpa_reauth_round=_cpa_reauth_round + 1,
             )
-        logger.warning(f"[Codex] 失败：{email}，{type(exc).__name__}: {str(exc)[:200]}")
-        logger.debug("[Codex] 失败详情:", exc_info=True)
+        logger.warning(f"[Codex] Thất bại：{email}，{type(exc).__name__}: {str(exc)[:200]}")
+        logger.debug("[Codex] Chi tiết lỗi:", exc_info=True)
         return _codex_result(
             status="failed",
             email=email,

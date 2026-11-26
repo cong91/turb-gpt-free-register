@@ -293,14 +293,14 @@ class RoxyLocalAssetCache:
         if not self.enabled:
             return self
         if not self.debugger_address:
-            logger.warning("[%s][本地缓存] Roxy 未返回 debuggerAddress，无法启用", self.label)
+            logger.warning("[%s][Bộ nhớ đệm cục bộ] Roxy không trả về debuggerAddress，không thể bật", self.label)
             return self
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self._thread = threading.Thread(target=self._run, name="roxy-asset-cache", daemon=True)
         self._thread.start()
         self._ready.wait(timeout=8)
         if not self._ready.is_set():
-            logger.warning("[%s][本地缓存] CDP 连接未及时就绪，本轮继续走网络", self.label)
+            logger.warning("[%s][Bộ nhớ đệm cục bộ] Kết nối CDP chưa sẵn sàng kịp thời，lần này tiếp tục qua mạng", self.label)
         return self
 
     def _run(self) -> None:
@@ -334,7 +334,7 @@ class RoxyLocalAssetCache:
                     },
                 )
             self._ready.set()
-            logger.info("[%s][本地缓存] 已启用 mode=%s dir=%s", self.label, self.mode, self.cache_dir)
+            logger.info("[%s][Bộ nhớ đệm cục bộ] Đã bật mode=%s dir=%s", self.label, self.mode, self.cache_dir)
             while not self._stop.is_set():
                 try:
                     raw = self._ws.recv()
@@ -348,7 +348,7 @@ class RoxyLocalAssetCache:
                     self._handle_message(json.loads(raw))
         except Exception as exc:  # noqa: BLE001
             self._remember_error(f"run: {type(exc).__name__}: {exc}")
-            logger.warning("[%s][本地缓存] 已停用：%s: %s", self.label, type(exc).__name__, exc)
+            logger.warning("[%s][Bộ nhớ đệm cục bộ] Đã tắt：%s: %s", self.label, type(exc).__name__, exc)
         finally:
             self._ready.set()
             try:
@@ -513,7 +513,7 @@ class RoxyLocalAssetCache:
         self._final_snapshot = dict(result)
         if self.enabled:
             logger.info(
-                "[%s][本地缓存] 结束 recorded=%s hits=%s misses=%s saved=%sB errors=%s",
+                "[%s][Bộ nhớ đệm cục bộ] Kết thúc recorded=%s hits=%s misses=%s saved=%sB errors=%s",
                 self.label,
                 result["recorded"],
                 result["hits"],

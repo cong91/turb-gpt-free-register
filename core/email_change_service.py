@@ -110,7 +110,7 @@ def _post_with_network_retry(
         attempt_started = time.monotonic()
         _append_log(
             account_id,
-            f"HTTP 请求开始：path={path} attempt={attempt}/3 "
+            f"Bắt đầu yêu cầu HTTP: path={path} attempt={attempt}/3 "
             f"route={_proxy_label(getattr(current, 'proxy', None))} "
             f"device_id={str(getattr(current, 'device_id', '') or '')[:12]}...",
         )
@@ -118,7 +118,7 @@ def _post_with_network_retry(
             result = _post(current, path, token, payload)
             _append_log(
                 account_id,
-                f"HTTP 请求成功：path={path} status=200 attempt={attempt}/3 cost={_cost(attempt_started)}",
+                f"Yêu cầu HTTP thành công: path={path} status=200 attempt={attempt}/3 cost={_cost(attempt_started)}",
             )
             return result, current
         except Exception as exc:
@@ -126,7 +126,7 @@ def _post_with_network_retry(
             text = str(exc)
             _append_log(
                 account_id,
-                f"HTTP 请求失败：path={path} attempt={attempt}/3 cost={_cost(attempt_started)} "
+                f"Yêu cầu HTTP thất bại: path={path} attempt={attempt}/3 cost={_cost(attempt_started)} "
                 f"error={type(exc).__name__}: {text[:300]}",
             )
             # 明确的业务 4xx 不重复提交；网络错误、429 和 5xx 才重试。
@@ -138,10 +138,10 @@ def _post_with_network_retry(
             next_route = "代理池新会话" if attempt == 1 else "直连兜底"
             _append_log(
                 account_id,
-                f"请求异常（第 {attempt}/3 次）：{type(exc).__name__}: {text[:300]}；"
-                f"{delay}s 后切换到{next_route}重试",
+                f"Yêu cầu gặp lỗi (lần {attempt}/3): {type(exc).__name__}: {text[:300]}; "
+                f"sau {delay}s chuyển sang {next_route} để thử lại",
             )
-            logger.warning("[邮箱换绑] %s attempt=%s failed: %s", path, attempt, text[:300])
+            logger.warning("[Đổi email] %s attempt=%s failed: %s", path, attempt, text[:300])
             time.sleep(delay)
             # 第二次从代理池重新选择出口；第三次明确直连，避免坏代理持续 reset。
             current = _new_session(
@@ -160,14 +160,14 @@ def _enqueue_live_check_after_change(account_id: int, email: str) -> dict:
         trigger="email_change_auto", proxy=None,
     )
     if result.get("accepted"):
-        logger.info("[邮箱换绑] 已自动加入查活队列 account_id=%s email=%s", account_id, email)
-        _append_log(account_id, f"自动查活已入队：email={email}")
+        logger.info("[Đổi email] Đã tự động đưa vào hàng đợi kiểm tra hoạt động account_id=%s email=%s", account_id, email)
+        _append_log(account_id, f"Đã tự động đưa kiểm tra trạng thái vào hàng đợi: email={email}")
     else:
         logger.warning(
-            "[邮箱换绑] 换绑成功，但自动查活入队失败 account_id=%s email=%s error=%s",
-            account_id, email, result.get("error") or "未知错误",
+            "[Đổi email] Đã đổi email thành công， nhưng không thể tự động xếp hàng kiểm tra hoạt động account_id=%s email=%s error=%s",
+            account_id, email, result.get("error") or "lỗi không xác định",
         )
-        _append_log(account_id, f"自动查活入队失败：{result.get('error') or '未知错误'}")
+        _append_log(account_id, f"Tự động xếp hàng kiểm tra hoạt động thất bại: {result.get('error') or 'lỗi không xác định'}")
     return result
 
 
@@ -197,7 +197,7 @@ def _refresh_recent_login(
 
     _append_log(
         account_id,
-        "Recent Login 开始：复用查活重新登录逻辑（CSRF → signin → authorize → 密码/OTP/MFA → OAuth callback → session/AT）",
+        "Bắt đầu Recent Login: dùng lại quy trình đăng nhập kiểm tra trạng thái (CSRF → signin → authorize → mật khẩu/OTP/MFA → OAuth callback → session/AT)",
     )
 
     # 保留本次换绑已经生成的账号级设备身份和浏览器画像，同时让查活预检
@@ -229,7 +229,7 @@ def _refresh_recent_login(
     for route_index, (route_proxy, route_state, route_label) in enumerate(routes):
         login_session: BrowserSession | None = None
         try:
-            _append_log(account_id, f"Recent Login 路线开始：{route_label}")
+            _append_log(account_id, f"Bắt đầu tuyến Recent Login: {route_label}")
             login_session, authorize_url = _network_preflight_with_retry(
                 email,
                 route_proxy,
@@ -254,7 +254,7 @@ def _refresh_recent_login(
                 raise RuntimeError("Recent Login 重新登录完成，但未获取到新 access_token")
             _append_log(
                 account_id,
-                f"Recent Login 完成：route={route_label}，已获取新鲜 AT，cost={_cost(login_started)}",
+                f"Recent Login hoàn tất: route={route_label}, đã nhận AT mới, cost={_cost(login_started)}",
             )
             return login_session, fresh_token
         except AccountUnusableError:
@@ -266,8 +266,8 @@ def _refresh_recent_login(
                 raise
             _append_log(
                 account_id,
-                "Recent Login 代理路线收到 403/会话熔断，"
-                f"关闭失败会话并从 CSRF 开始使用独立直连兜底：{type(exc).__name__}: {str(exc)[:260]}",
+                "Tuyến proxy của Recent Login nhận 403/cầu dao phiên đã ngắt, "
+                f"đóng phiên lỗi và dùng kết nối trực tiếp dự phòng độc lập bắt đầu từ CSRF: {type(exc).__name__}: {str(exc)[:260]}",
             )
             if login_session is not None:
                 try:
@@ -299,13 +299,13 @@ def _begin_change_with_optional_reauth(
             payload={"email": new_email},
             fingerprint_email=current_email,
         )
-        _append_log(account_id, "现有 AT 满足 Recent Login 要求，已跳过原邮箱 OTP 重认证")
+        _append_log(account_id, "AT hiện tại đáp ứng yêu cầu Recent Login; đã bỏ qua xác thực lại bằng OTP của email cũ")
         return session, access_token, otp_after_ts, False
     except Exception as exc:
         if not _is_reauth_required(exc):
             raise
 
-    _append_log(account_id, "服务端返回 reauth_required，开始按查活逻辑重新登录原账号")
+    _append_log(account_id, "Máy chủ trả về reauth_required; bắt đầu đăng nhập lại tài khoản cũ theo quy trình kiểm tra trạng thái")
     session, fresh_token = _refresh_recent_login(
         session,
         account_id=account_id,
@@ -322,7 +322,7 @@ def _begin_change_with_optional_reauth(
         payload={"email": new_email},
         fingerprint_email=current_email,
     )
-    _append_log(account_id, "原账号重新登录完成，使用新鲜 AT 重试 begin 成功")
+    _append_log(account_id, "Đăng nhập lại tài khoản cũ hoàn tất; thử lại begin bằng AT mới thành công")
     return session, fresh_token, otp_after_ts, True
 
 
@@ -342,18 +342,25 @@ def _check_live_in_current_session(
     from core.chatgpt_auth import get_csrf_token, signin_openai
     from core.openai_auth import follow_authorize
 
+    token_snapshot = db.get_account_token_snapshot(account_id, expected_email=email)
+    if token_snapshot is None:
+        return {
+            "ok": False,
+            "status": "failed",
+            "error": "账号不存在、邮箱已变更或安全操作正在进行，请稍后重新查活",
+        }
     live_started = time.monotonic()
-    _append_log(account_id, "原会话查活开始：复用 Cookie、CF 状态、出口和当前指纹")
+    _append_log(account_id, "Bắt đầu kiểm tra trạng thái bằng phiên gốc: dùng lại Cookie, trạng thái CF, tuyến mạng và dấu vân tay hiện tại")
     step_started = time.monotonic()
     csrf = get_csrf_token(session)
-    _append_log(account_id, f"原会话查活：CSRF 获取成功，cost={_cost(step_started)}")
+    _append_log(account_id, f"Kiểm tra trạng thái bằng phiên gốc: lấy CSRF thành công, cost={_cost(step_started)}")
     step_started = time.monotonic()
     authorize_url = signin_openai(session, csrf, email)
-    _append_log(account_id, f"原会话查活：signin 成功并取得 authorize URL，cost={_cost(step_started)}")
+    _append_log(account_id, f"Kiểm tra trạng thái bằng phiên gốc: signin thành công và nhận authorize URL, cost={_cost(step_started)}")
     otp_after_ts = time.time()
     step_started = time.monotonic()
     follow_authorize(session, authorize_url)
-    _append_log(account_id, f"原会话查活：authorize 跟随完成，进入密码/OTP/MFA 阶段，cost={_cost(step_started)}")
+    _append_log(account_id, f"Kiểm tra trạng thái bằng phiên gốc: đã theo authorize, chuyển sang bước mật khẩu/OTP/MFA, cost={_cost(step_started)}")
     step_started = time.monotonic()
     session_info = _login_via_password_or_otp(
         session,
@@ -364,7 +371,7 @@ def _check_live_in_current_session(
     access_token = str((session_info or {}).get("accessToken") or "").strip()
     if not access_token:
         raise RuntimeError("换绑后原会话查活未获取到 access_token")
-    _append_log(account_id, f"原会话查活：登录验证及 session 获取成功，cost={_cost(step_started)}")
+    _append_log(account_id, f"Kiểm tra trạng thái bằng phiên gốc: xác minh đăng nhập và lấy session thành công, cost={_cost(step_started)}")
     result = {
         "ok": True,
         "status": "live",
@@ -375,8 +382,17 @@ def _check_live_in_current_session(
         "fingerprint": _safe_fingerprint_for_account(session),
         "fingerprint_text": _safe_fingerprint_text_for_account(session),
     }
-    db.update_account_liveness(account_id, result)
-    _append_log(account_id, f"原会话查活成功：最新 AT 已写回，total={_cost(live_started)}")
+    saved = db.update_account_liveness(
+        account_id,
+        result,
+        expected_email=email,
+        expected_token_generation=token_snapshot["token_generation"],
+    )
+    if not saved:
+        error = "Trạng thái tài khoản đã thay đổi; không lưu kết quả kiểm tra, vui lòng kiểm tra lại"
+        logger.warning("[Đổi email] Kiểm tra hoạt động của phiên ban đầu thất bại account_id=%s: %s", account_id, error)
+        return {"ok": False, "status": "failed", "error": error}
+    _append_log(account_id, f"Kiểm tra trạng thái bằng phiên gốc thành công: đã ghi AT mới nhất, total={_cost(live_started)}")
     return result
 
 
@@ -387,18 +403,22 @@ def _run(account_id: int, source: str) -> dict:
     with _LOCK:
         _RUNNING.add(account_id)
     try:
-        _append_log(account_id, f"任务执行开始：account_id={account_id} source={source}")
+        _append_log(account_id, f"Bắt đầu thực thi tác vụ: account_id={account_id} source={source}")
         stage = "读取账号"
         account = db.get_account(account_id)
         if not account:
             raise RuntimeError("账号不存在")
-        token = str(account.get("access_token") or "").strip()
+        current_email = str(account.get("email") or "").strip()
+        token_snapshot = db.get_account_token_snapshot(account_id, expected_email=current_email)
+        if token_snapshot is None:
+            raise RuntimeError("账号不存在、邮箱已变更或安全操作正在进行，请稍后重试")
+        token = str(token_snapshot.get("access_token") or "").strip()
         if not token:
             raise RuntimeError("账号缺少 access_token，请先查活刷新 AT")
         stage = "领取新邮箱"
         acquire_started = time.monotonic()
         new_email = acquire_email_from_source(source)
-        _append_log(account_id, f"新邮箱领取成功：source={source} email={new_email} cost={_cost(acquire_started)}")
+        _append_log(account_id, f"Đã nhận email mới: source={source} email={new_email} cost={_cost(acquire_started)}")
         if new_email.lower() == str(account.get("email") or "").lower():
             raise RuntimeError("领取到的邮箱与当前邮箱相同")
         if not db.mark_account_email_change_running(account_id, new_email):
@@ -407,18 +427,17 @@ def _run(account_id: int, source: str) -> dict:
         stage = "创建网络会话"
         saved_proxy = _proxy(account.get("proxy_used"))
         # 账号没有可复用的真实代理 URL 时，先按全局代理池选路，而不是直接裸连。
-        current_email = str(account.get("email") or "").strip()
         current_source = str(account.get("email_source") or "").strip().lower()
         session = _new_session(account_id, saved_proxy or None, email=current_email)
         _append_log(
             account_id,
-            f"网络会话已创建：route={'账号代理' if saved_proxy else '全局代理池/默认网络'} "
+            f"Đã tạo phiên mạng: route={'proxy tài khoản' if saved_proxy else 'pool proxy toàn cục/mạng mặc định'} "
             f"proxy={_proxy_label(getattr(session, 'proxy', None))}",
         )
-        _append_log(account_id, f"指纹摘要：{session.fingerprint_summary_text()}")
+        _append_log(account_id, f"Tóm tắt dấu vân tay: {session.fingerprint_summary_text()}")
 
-        logger.info("[邮箱换绑] begin account_id=%s old=%s new=%s source=%s", account_id, account.get("email"), new_email, source)
-        _append_log(account_id, f"开始换绑：原邮箱={account.get('email') or '-'}，新邮箱={new_email}，来源={source}")
+        logger.info("[Đổi email] begin account_id=%s old=%s new=%s source=%s", account_id, account.get("email"), new_email, source)
+        _append_log(account_id, f"Bắt đầu đổi email: email cũ={account.get('email') or '-'} email mới={new_email} nguồn={source}")
         stage = "发送新邮箱验证码/按需重认证"
         session, token, after_ts, reauthenticated = _begin_change_with_optional_reauth(
             session,
@@ -430,12 +449,12 @@ def _run(account_id: int, source: str) -> dict:
         )
         _append_log(
             account_id,
-            f"新邮箱验证码发送成功，开始等待 OTP；reauth={'yes' if reauthenticated else 'no'}",
+            f"Đã gửi mã xác minh đến email mới; bắt đầu chờ OTP; reauth={'yes' if reauthenticated else 'no'}",
         )
         stage = "等待新邮箱 OTP"
         otp_started = time.monotonic()
         otp = wait_for_otp(new_email, after_ts=after_ts, email_source=source, force_service=True)
-        _append_log(account_id, f"新邮箱 OTP 获取成功：source={source} cost={_cost(otp_started)}（验证码不写入日志）")
+        _append_log(account_id, f"Đã nhận OTP cho email mới: source={source} cost={_cost(otp_started)} (không ghi mã xác minh vào nhật ký)")
         stage = "验证新邮箱 OTP"
         _, session = _post_with_network_retry(
             session, account_id=account_id,
@@ -443,7 +462,7 @@ def _run(account_id: int, source: str) -> dict:
             payload={"email": new_email, "code": otp},
             fingerprint_email=current_email,
         )
-        _append_log(account_id, "新邮箱 OTP 服务端验证成功，开始更新本地账号记录")
+        _append_log(account_id, "OTP của email mới đã được máy chủ xác minh; bắt đầu cập nhật bản ghi tài khoản cục bộ")
 
         stage = "更新本地账号"
         db_started = time.monotonic()
@@ -451,7 +470,7 @@ def _run(account_id: int, source: str) -> dict:
             account_id, ok=True, new_email=new_email, source=source,
             material_line=email_material_line(new_email, source),
         )
-        _append_log(account_id, f"本地账号更新成功：current_email={new_email}，旧 AT 已清空，cost={_cost(db_started)}")
+        _append_log(account_id, f"Cập nhật tài khoản cục bộ thành công: current_email={new_email}; AT cũ đã được xóa, cost={_cost(db_started)}")
         # 抓包显示 verify 后旧 AT 会立刻 401，但当前会话中的 __cf_bm、OAuth
         # Cookie 和出口连续性仍然有效。优先在该会话内重新登录，避免另建会话后
         # `/api/auth/csrf` 被 CF 403；原会话失败时再退回后台查活队列。
@@ -465,15 +484,22 @@ def _run(account_id: int, source: str) -> dict:
             )
             live_mode = "same_session"
         except Exception as live_exc:
-            _append_log(
-                account_id,
-                f"原会话查活失败：{type(live_exc).__name__}: {str(live_exc)[:300]}；改用后台查活队列",
-            )
-            logger.warning("[邮箱换绑] 原会话查活失败 account_id=%s: %s", account_id, str(live_exc)[:300])
-            live_result = _enqueue_live_check_after_change(account_id, new_email)
+            logger.warning("[Đổi email] Kiểm tra hoạt động của phiên ban đầu thất bại account_id=%s: %s", account_id, str(live_exc)[:300])
+            try:
+                _append_log(
+                    account_id,
+                    f"Kiểm tra trạng thái bằng phiên gốc thất bại: {type(live_exc).__name__}: {str(live_exc)[:300]}; chuyển sang hàng đợi kiểm tra trạng thái nền",
+                )
+                live_result = _enqueue_live_check_after_change(account_id, new_email)
+            except Exception as enqueue_exc:
+                logger.warning("[Đổi email] Không thể xếp hàng kiểm tra hoạt động trong nền account_id=%s: %s", account_id, str(enqueue_exc)[:300])
+                live_result = {"ok": False, "error": f"查活入队失败: {type(enqueue_exc).__name__}: {str(enqueue_exc)[:200]}"}
             live_mode = "queued"
-        logger.info("[邮箱换绑] 成功 account_id=%s new=%s；已执行换绑后查活", account_id, new_email)
-        _append_log(account_id, f"换绑任务完成：live_check_mode={live_mode} total={_cost(task_started)}")
+        logger.info("[Đổi email] Thành công account_id=%s new=%s； đã kiểm tra hoạt động sau khi đổi email", account_id, new_email)
+        try:
+            _append_log(account_id, f"Tác vụ đổi email hoàn tất: live_check_mode={live_mode} total={_cost(task_started)}")
+        except OSError:
+            logger.exception("[Đổi email] Không thể ghi nhật ký hoàn tất account_id=%s", account_id)
         return {
             "ok": True, "id": account_id, "email": new_email,
             "live_check_started": bool(live_result.get("ok") or live_result.get("accepted")),
@@ -483,15 +509,15 @@ def _run(account_id: int, source: str) -> dict:
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         db.finish_account_email_change(account_id, ok=False, new_email=new_email or None, source=source, error=error)
-        _append_log(account_id, f"换绑失败：stage={stage} total={_cost(task_started)} error={error}")
+        _append_log(account_id, f"Đổi email thất bại: stage={stage} total={_cost(task_started)} error={error}")
         if new_email:
             try:
-                release_email_if_unconsumed(new_email, note=f"账号 #{account_id} 换绑失败: {error[:300]}")
-                _append_log(account_id, f"失败邮箱处理完成：已请求回收 email={new_email}")
+                release_email_if_unconsumed(new_email, note=f"Tài khoản #{account_id} đổi email thất bại: {error[:300]}")
+                _append_log(account_id, f"Đã xử lý email thất bại: đã yêu cầu thu hồi email={new_email}")
             except Exception:
-                _append_log(account_id, f"失败邮箱回收异常：email={new_email}")
-                logger.exception("[邮箱换绑] 回收新邮箱失败: %s", new_email)
-        logger.exception("[邮箱换绑] 失败 account_id=%s", account_id)
+                _append_log(account_id, f"Ngoại lệ khi thu hồi email thất bại: email={new_email}")
+                logger.exception("[Đổi email] Không thể thu hồi hộp thư mới: %s", new_email)
+        logger.exception("[Đổi email] Thất bại account_id=%s", account_id)
         return {"ok": False, "id": account_id, "error": error}
     finally:
         with _LOCK:
@@ -507,14 +533,14 @@ def enqueue(account_id: int, source: str, trigger: str = "manual") -> dict:
     if not db.claim_account_email_change(account_id, source, trigger):
         _SLOTS.release()
         return {"accepted": False, "busy": True, "error": "账号正在换绑或不存在"}
-    _append_log(account_id, f"换绑任务已入队：source={source} trigger={trigger}", clear=True)
+    _append_log(account_id, f"Đã đưa tác vụ đổi email vào hàng đợi: source={source} trigger={trigger}", clear=True)
     try:
         future = _EXECUTOR.submit(_run, account_id, source)
         return {"accepted": True, "future": future}
     except Exception as exc:
         _SLOTS.release()
         db.finish_account_email_change(account_id, ok=False, error=str(exc))
-        _append_log(account_id, f"换绑任务提交失败：{type(exc).__name__}: {exc}")
+        _append_log(account_id, f"Không thể gửi tác vụ đổi email: {type(exc).__name__}: {exc}")
         return {"accepted": False, "error": str(exc)}
 
 

@@ -291,8 +291,8 @@ def change_account_password(
     old_password = account.password
     # 发送变更前：明确打出旧密码与即将提交的随机/指定新密码（测活批量改密入口）
     logger.info(
-        "[MailCom][测活/批量改密] 变更前 email=%s old_password=%s "
-        "new_password=%s generated=%s (即将发送 passwordChange)",
+        "[MailCom][Kiểm tra hoạt động/Đổi mật khẩu hàng loạt] Trước khi đổi email=%s old_password=%s "
+        "new_password=%s generated=%s (sắp gửi passwordChange)",
         account.username,
         old_password,
         new_password,
@@ -309,7 +309,7 @@ def change_account_password(
         change_mailcom_password(client, account.password, new_password)
     except Exception as exc:
         logger.error(
-            "[MailCom][测活/批量改密] 变更失败 email=%s old_password=%s "
+            "[MailCom][Kiểm tra hoạt động/Đổi mật khẩu hàng loạt] Đổi mật khẩu thất bại email=%s old_password=%s "
             "attempted_new_password=%s err=%s",
             account.username,
             old_password,
@@ -318,7 +318,7 @@ def change_account_password(
         )
         raise
     logger.info(
-        "[MailCom][测活/批量改密] 变更后 email=%s old_password=%s "
+        "[MailCom][Kiểm tra hoạt động/Đổi mật khẩu hàng loạt] Sau khi đổi email=%s old_password=%s "
         "new_password=%s status=success",
         account.username,
         old_password,
@@ -364,8 +364,8 @@ def change_mailcom_password_for_email(
 
     # 发送变更前：先打出变更前密码与即将提交的随机/指定新密码（自动化注册前改密入口）
     logger.info(
-        "[MailCom][自动化改密] 变更前 email=%s old_password=%s "
-        "new_password=%s generated=%s (即将发送 passwordChange)",
+        "[MailCom][Tự động đổi mật khẩu] Trước khi đổi email=%s old_password=%s "
+        "new_password=%s generated=%s (sắp gửi passwordChange)",
         email,
         current_password,
         new_password,
@@ -384,7 +384,7 @@ def change_mailcom_password_for_email(
         change_mailcom_password(client, current_password, new_password)
     except Exception as exc:
         logger.error(
-            "[MailCom][自动化改密] 变更失败 email=%s old_password=%s "
+            "[MailCom][Tự động đổi mật khẩu] Đổi mật khẩu thất bại email=%s old_password=%s "
             "attempted_new_password=%s err=%s",
             email,
             current_password,
@@ -393,7 +393,7 @@ def change_mailcom_password_for_email(
         )
         raise
     logger.info(
-        "[MailCom][自动化改密] 变更后 email=%s old_password=%s "
+        "[MailCom][Tự động đổi mật khẩu] Sau khi đổi email=%s old_password=%s "
         "new_password=%s status=success",
         email,
         current_password,
@@ -411,13 +411,13 @@ def change_mailcom_password_for_email(
 
         db.update_mailcom_email_password(email, new_password)
         logger.info(
-            "[MailCom][自动化改密] %s 新密码已回写 DB email_pool.password new_password=%s",
+            "[MailCom][Tự động đổi mật khẩu] %s Đã ghi lại mật khẩu mới vào DB email_pool.password new_password=%s",
             email,
             new_password,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning(
-            "[MailCom][自动化改密] %s 新密码回写 DB 失败（不影响本次注册取件，缓存已更新）: %s",
+            "[MailCom][Tự động đổi mật khẩu] %s Ghi lại mật khẩu mới vào DB thất bại（không ảnh hưởng đến việc nhận thư cho lần đăng ký này， bộ nhớ đệm đã được cập nhật）: %s",
             email,
             exc,
         )
@@ -461,7 +461,7 @@ def maybe_change_mailcom_password_before_register(
         return None
 
     logger.info(
-        "[MailCom][自动化改密] 注册前改密触发 email=%s (将生成/使用随机新密码并写变更前/后日志)",
+        "[MailCom][Tự động đổi mật khẩu] Đã kích hoạt đổi mật khẩu trước khi đăng ký email=%s (sẽ tạo/dùng mật khẩu mới ngẫu nhiên và ghi nhật ký trước/sau khi đổi)",
         email,
     )
     return change_mailcom_password_for_email(email, new_password=new_password)

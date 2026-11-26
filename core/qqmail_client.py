@@ -184,7 +184,7 @@ def _search_messages(mail: imaplib.IMAP4_SSL, after_dt: datetime | None = None) 
 
     status, msg_ids = mail.search(None, search_criteria)
     if status != "OK":
-        logger.warning(f"[QQMail] IMAP search 失败: {status}")
+        logger.warning(f"[QQMail] IMAP search thất bại: {status}")
         return []
 
     ids = msg_ids[0].split() if msg_ids[0] else []
@@ -205,7 +205,7 @@ def _search_messages(mail: imaplib.IMAP4_SSL, after_dt: datetime | None = None) 
             item = _msg_to_dict(msg)
             messages.append(item)
         except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[QQMail] 解析邮件 {mid} 失败: {exc}")
+            logger.debug(f"[QQMail] Không thể phân tích thư {mid} : {exc}")
             continue
 
     return messages
@@ -232,7 +232,7 @@ def pick_domain_email() -> str:
     email = f"{prefix}@{domain}"
 
     claim_next_domain_email(email)
-    logger.info(f"[QQMail] 生成域名邮箱: {email}")
+    logger.info(f"[QQMail] Đã tạo địa chỉ email theo tên miền: {email}")
     return email
 
 
@@ -273,8 +273,8 @@ def fetch_latest_otp(
     after_dt = datetime.fromtimestamp(after_ts - 30, tz=timezone.utc)
 
     logger.info(
-        f"[QQMail] 开始轮询 QQ 邮箱收件箱（域名: {email}），"
-        f"最长 {max_wait or _email_cfg.OTP_MAX_WAIT}s, settle={settle}s..."
+        f"[QQMail] Bắt đầu kiểm tra định kỳ QQ hộp thư đến（tên miền: {email}），"
+        f" tối đa {max_wait or _email_cfg.OTP_MAX_WAIT}s, settle={settle}s..."
     )
 
     target_lower = email.lower()
@@ -290,7 +290,7 @@ def fetch_latest_otp(
             mail = _connect_imap()
             messages = _search_messages(mail, after_dt=after_dt)
         except QQMailClientError as exc:
-            logger.warning(f"[QQMail] IMAP 连接失败: {exc}")
+            logger.warning(f"[QQMail] IMAP kết nối thất bại: {exc}")
             messages = []
         finally:
             if mail:
@@ -335,13 +335,13 @@ def fetch_latest_otp(
             if ts > best_ts:
                 if best_otp:
                     logger.info(
-                        f"[QQMail] 发现更晚的 OTP={otp} (ts={raw_ts}), "
-                        f"替换之前的 {best_otp}, 重置 settle 计时"
+                        f"[QQMail] Tìm thấy mã mới hơn mã xác minh (ts={raw_ts}), "
+                        f"thay thế mã ứng viên trước đó, tính lại thời gian chờ settle từ đầu"
                     )
                 else:
                     logger.info(
-                        f"[QQMail] 首次锁定 OTP={otp}, ts={raw_ts}, "
-                        f"subject={subject!r}, 等 {settle}s 看是否有更晚邮件..."
+                        f"[QQMail] Lần đầu chọn mã xác minh, ts={raw_ts}, "
+                        f"subject={subject!r}, chờ {settle}s để xem có thư mới hơn không..."
                     )
                 best_otp = otp
                 best_ts = ts
@@ -353,26 +353,26 @@ def fetch_latest_otp(
         now = time.time()
         if best_otp and settle_until is not None and now >= settle_until:
             logger.info(
-                f"[QQMail] settle 完成，返回 OTP={best_otp}, subject={best_subject!r}"
+                f"[QQMail] Đã hoàn tất settle và nhận mã xác minh, subject={best_subject!r}"
             )
             return best_otp
 
         remaining = int(deadline - now)
         if best_otp:
             logger.info(
-                f"[QQMail] 已锁定候选 OTP={best_otp}，等 settle 中"
-                f"（剩余 settle ~{int(settle_until - now)}s, 总剩余 {remaining}s）..."
+                f"[QQMail] Đã chọn mã xác minh ứng viên，đang chờ hết thời gian settle "
+                f"（còn settle ~{int(settle_until - now)}s, tổng thời gian còn lại {remaining}s）..."
             )
         else:
             logger.info(
-                f"[QQMail] 暂未收到 OpenAI 邮件，{interval}s 后重试（剩余 {remaining}s）..."
+                f"[QQMail] Chưa nhận được thư từ OpenAI nào，{interval}s nữa sẽ thử lại（còn {remaining}s）..."
             )
         time.sleep(interval)
 
     # 超时但有候选
     if best_otp:
         logger.warning(
-            f"[QQMail] 总超时但已有候选，返回 OTP={best_otp} (subject={best_subject!r})"
+            f"[QQMail] Đã hết thời gian chờ nhưng đã có mã xác minh ứng viên，trả về mã này (subject={best_subject!r})"
         )
         return best_otp
 

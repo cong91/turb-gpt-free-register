@@ -14,7 +14,7 @@ Maintain the Python-first ChatGPT registration and Codex OAuth tool without leak
 
 1. This `AGENTS.md` and the task-specific nearby code/tests.
 2. `README.md`, `.env.example`, and relevant files under `config/`; for deployment changes also read the README "Production Docker / CI-CD" section, `compose.yaml`, `Dockerfile`, `deploy/deploy.sh`, and `.github/workflows/ci-cd.yml`.
-3. `.codex/memory/project/tech-stack.md` and `.codex/memory/project/project.md`; consult preserved legacy `.zcode/` memory only when needed.
+3. `.agents/memory/project/tech-stack.md` and `.agents/memory/project/project.md` (plus preserved `.codex/memory/project/` and legacy `.zcode/` memory when needed).
 4. Code and tests; external guidance applies only when it matches this repository.
 
 ## Stack and Structure

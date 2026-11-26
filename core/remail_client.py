@@ -305,7 +305,7 @@ def _saved_context_metadata(email: str) -> dict:
 
         row = db.get_account_by_email(email)
     except Exception as exc:  # noqa: BLE001
-        logger.debug("[Remail] 读取已注册账号订单信息失败: %s: %s", type(exc).__name__, exc)
+        logger.debug("[Remail] Không thể đọc thông tin đơn hàng của tài khoản đã đăng ký: %s: %s", type(exc).__name__, exc)
         return {}
     if not row:
         return {}
@@ -383,7 +383,7 @@ def restore_account_context(email: str) -> RemailAccount | None:
         account = _context_from_order(order, target)
         if account is not None:
             logger.info(
-                "[Remail] 已从账号保存信息恢复取件上下文: %s order=%s",
+                "[Remail] Đã khôi phục ngữ cảnh nhận thư từ dữ liệu lưu trong tài khoản: %s order=%s",
                 target,
                 account.order_no or "-",
             )
@@ -396,12 +396,12 @@ def restore_account_context(email: str) -> RemailAccount | None:
                 _request("GET", f"/v1/open/orders/{quote(saved_order_no, safe='')}")
             )
         except RemailError as exc:
-            logger.debug("[Remail] 按已保存订单号恢复失败: order=%s error=%s", saved_order_no, exc)
+            logger.debug("[Remail] Không thể khôi phục theo mã đơn hàng đã lưu: order=%s error=%s", saved_order_no, exc)
         else:
             account = _context_from_order(detail, target)
             if account is not None:
                 logger.info(
-                    "[Remail] 已按订单号恢复取件上下文: %s order=%s",
+                    "[Remail] Đã khôi phục ngữ cảnh nhận thư theo mã đơn hàng: %s order=%s",
                     target,
                     account.order_no or saved_order_no,
                 )
@@ -416,7 +416,7 @@ def restore_account_context(email: str) -> RemailAccount | None:
             params={"search": target},
         )
     except RemailError as exc:
-        logger.debug("[Remail] 按邮箱搜索订单失败: email=%s error=%s", target, exc)
+        logger.debug("[Remail] Không thể tìm đơn hàng theo địa chỉ email: email=%s error=%s", target, exc)
         return None
 
     candidates = [
@@ -439,7 +439,7 @@ def restore_account_context(email: str) -> RemailAccount | None:
         account = _context_from_order(order, target)
         if account is not None:
             logger.info(
-                "[Remail] 已按邮箱搜索恢复取件上下文: %s order=%s",
+                "[Remail] Đã khôi phục ngữ cảnh nhận thư bằng cách tìm theo địa chỉ email: %s order=%s",
                 target,
                 account.order_no or "-",
             )
@@ -458,7 +458,7 @@ def restore_account_context(email: str) -> RemailAccount | None:
         account = _context_from_order(detail, target)
         if account is not None:
             logger.info(
-                "[Remail] 已按订单详情恢复取件上下文: %s order=%s",
+                "[Remail] Đã khôi phục ngữ cảnh nhận thư từ chi tiết đơn hàng: %s order=%s",
                 target,
                 account.order_no or order_no,
             )
@@ -538,7 +538,7 @@ def pick_account() -> RemailAccount:
         email_suffix=email_suffix,
     )
     _cache_context(account)
-    logger.info("[Remail] 已创建邮箱订单: %s order=%s project=%s", email, order_no or "-", project_id)
+    logger.info("[Remail] Đã tạo đơn hàng hộp thư: %s order=%s project=%s", email, order_no or "-", project_id)
     return account
 
 
@@ -558,7 +558,7 @@ def release_account(email: str, status: str = "available", note: str | None = No
         account = _CONTEXT_CACHE.pop(_cache_key(email), None)
     if account:
         logger.info(
-            "[Remail] 已释放取件上下文: %s order=%s status=%s note=%s",
+            "[Remail] Đã giải phóng ngữ cảnh nhận thư: %s order=%s status=%s note=%s",
             email,
             account.order_no or "-",
             status,
@@ -663,7 +663,7 @@ def fetch_latest_otp(
     settle_until: float | None = None
     last_error = "收件箱为空或尚未出现新的验证码"
 
-    logger.info("[Remail] 开始轮询邮箱 %s，最长 %ss", target, wait_seconds)
+    logger.info("[Remail] Bắt đầu kiểm tra định kỳ hộp thư %s， tối đa %ss", target, wait_seconds)
     while time.monotonic() <= deadline:
         try:
             payload = _request(
@@ -699,7 +699,7 @@ def fetch_latest_otp(
                     best_otp = code
                     best_timestamp = candidate_time
                     settle_until = time.monotonic() + settle
-                    logger.info("[Remail] 锁定 OTP 候选，等待 %ss 确认", settle)
+                    logger.info("[Remail] Đã chọn OTP ứng viên， chờ %ss để xác nhận", settle)
 
             if best_otp and settle_until is not None and time.monotonic() >= settle_until:
                 return best_otp
