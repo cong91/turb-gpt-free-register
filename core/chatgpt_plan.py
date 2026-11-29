@@ -336,6 +336,7 @@ def check_account_plan(
     *,
     proxy: str | None = None,
     browser_transport: PlanCheckBrowserTransport | None = None,
+    session_cookies: list[dict] | None = None,
     require_proxy: bool = False,
     timezone_offset_min: str = "-",
     timeout: float | None = None,
@@ -360,6 +361,7 @@ def check_account_plan(
                     token,
                     proxy=required_route,
                     browser_transport=None,
+                    session_cookies=session_cookies,
                     timezone_offset_min=timezone_offset_min,
                     timeout=timeout,
                     max_attempts=max_attempts,
@@ -383,6 +385,7 @@ def check_account_plan(
             token,
             proxy=proxy,
             browser_transport=browser_transport,
+            session_cookies=session_cookies,
             timezone_offset_min=timezone_offset_min,
             timeout=timeout,
             max_attempts=max_attempts,
@@ -402,6 +405,7 @@ def check_account_plan(
             token,
             proxy=active_proxy,
             browser_transport=browser_transport,
+            session_cookies=session_cookies,
             timezone_offset_min=timezone_offset_min,
             timeout=timeout,
             max_attempts=max_attempts,
@@ -422,6 +426,7 @@ def _check_account_plan_impl(
     *,
     proxy: str | None = None,
     browser_transport: PlanCheckBrowserTransport | None = None,
+    session_cookies: list[dict] | None = None,
     timezone_offset_min: str = "-",
     timeout: float | None = None,
     max_attempts: int | None = None,
@@ -492,6 +497,10 @@ def _check_account_plan_impl(
                     fingerprint_seed=account_seed,
                 )
             )
+            if owns_env and session_cookies:
+                from core.browser_session_cookies import apply_session_cookies
+
+                apply_session_cookies(env, session_cookies)
             try:
                 offset_value = int(str(timezone_offset_min).strip())
             except (TypeError, ValueError):

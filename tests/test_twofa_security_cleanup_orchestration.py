@@ -55,11 +55,7 @@ class TwofaCleanupOrchestrationTests(unittest.TestCase):
         def persist(*_args, **kwargs):
             self.events.append("persist")
             self.assertEqual(kwargs.get("totp_secret"), "NEWTOTP")
-            self.assertEqual(kwargs.get("security_cleanup", {}).get("status"), "pending")
-            owner = kwargs.get("claim_owner_id")
-            self.assertIsInstance(owner, str)
-            self.assertEqual(uuid.UUID(owner).hex, owner)
-            self.claim_owner_id = owner
+            self.assertEqual(kwargs.get("security_cleanup", {}).get("status"), "complete")
             return persist_twofa and bool(kwargs.get("access_token"))
 
         def post_auth(**_kwargs):
@@ -69,19 +65,9 @@ class TwofaCleanupOrchestrationTests(unittest.TestCase):
             self.events.append("security_cleanup")
             self.assertIs(args[0], self.driver)
             self.assertEqual(kwargs["expected_email"], self.item.email)
-            self.assertEqual(kwargs["totp_secret"], "NEWTOTP")
+            self.assertEqual(kwargs["totp_secret"], self.item.current_totp_secret)
             if cleanup_effect:
                 return cleanup_effect(*args, **kwargs)
-            if cleanup_result.get("status") in {"complete", "uncertain"}:
-                facts = {"passkeys_removed": False, "logout_all_confirmed": False, "removed_count": 0}
-                for count in range(cleanup_result.get("removed_count", 0)):
-                    kwargs["checkpoint"]("passkey_submitted", {**facts, "removed_count": count})
-                    kwargs["checkpoint"]("pending", {**facts, "removed_count": count + 1})
-                facts = {**facts, "passkeys_removed": True, "removed_count": cleanup_result["removed_count"]}
-                kwargs["checkpoint"]("passkeys_removed", facts)
-                kwargs["checkpoint"]("logout_submitted", facts)
-                if cleanup_result["status"] == "complete":
-                    kwargs["checkpoint"]("complete", cleanup_result)
             return dict(cleanup_result)
 
         patches = (
@@ -102,6 +88,7 @@ class TwofaCleanupOrchestrationTests(unittest.TestCase):
                 "account_id": 7, "created": False, "generation": "rotation-generation",
                 "access_token": "old-token",
             }),
+            patch("core.browser_twofa_change.db.release_twofa_change", return_value=True),
             patch("core.twofa_change_cleanup.db.release_twofa_security_cleanup_claim", return_value=True),
             patch("core.twofa_change_cleanup.db.claim_twofa_security_cleanup", side_effect=AssertionError(
                 "run_cleanup must use the caller's existing claim"
@@ -115,42 +102,38 @@ class TwofaCleanupOrchestrationTests(unittest.TestCase):
             result = run_twofa_change(self.item, login_codex_after_change=with_codex)
         return result, mocks
 
-    def test_cleanup_is_mandatory_and_runs_after_post_auth_before_profile_close(self):
+    def test_cleanup_is_mandatory_and_runs_before_rotation_and_post_auth(self):
         result, mocks = self._run()
         self.assertTrue(result["ok"])
         self.assertTrue(result["security_cleanup_required"])
         mocks[15].assert_not_called()
-        mocks[16].assert_called_once_with(
-            7, owner_id=self.claim_owner_id, stage="pending", email=self.item.email,
-            totp_secret="NEWTOTP", generation="rotation-generation", removed_count=0,
-        )
-        for call in mocks[9].call_args_list + mocks[10].call_args_list:
-            self.assertEqual(call.kwargs["claim_owner_id"], self.claim_owner_id)
         self.assertTrue(result["security_cleanup"]["passkeys_removed"])
         self.assertTrue(result["security_cleanup"]["logout_all_confirmed"])
-        self.assertEqual(self.events, ["rotate", "persist", "post_auth", "security_cleanup", "close", "profile_cleanup", "proxy_release"])
+        self.assertEqual(self.events, ["security_cleanup", "rotate", "persist", "post_auth", "close", "profile_cleanup", "proxy_release"])
 
-    def test_unsaved_new_token_defers_logout_and_remains_retryable(self):
+    def test_unsaved_new_token_stops_post_auth_after_phase1_cleanup(self):
         result, mocks = self._run(persist_token=False)
         self.assertFalse(result["ok"])
         self.assertFalse(result["access_token_saved"])
         self.assertFalse(result["retryable"])
-        self.assertNotIn("security_cleanup", result)
+        self.assertIn("security_cleanup", self.events)
         mocks[10].assert_not_called()
-        self.assertNotIn("security_cleanup", self.events)
+        self.assertNotIn("post_auth", self.events)
 
-    def test_cleanup_failure_keeps_saved_totp_and_is_partial_not_success(self):
+    def test_cleanup_failure_aborts_before_totp_rotation(self):
         result, _ = self._run(cleanup_result={
             "status": "failed", "passkeys_removed": False, "logout_all_confirmed": False,
             "removed_count": 0, "error": "Không thể xóa passkey", "retryable": True,
         })
         self.assertFalse(result["ok"])
-        self.assertTrue(result["persisted"])
-        self.assertTrue(result["twofa_updated"])
+        self.assertFalse(result["persisted"])
+        self.assertFalse(result["twofa_updated"])
+        self.assertTrue(result["remote_change_not_started"])
         self.assertEqual(result["security_cleanup"]["status"], "failed")
         self.assertTrue(result["retryable"])
+        self.assertNotIn("rotate", self.events)
 
-    def test_uncertain_cleanup_cannot_retry_the_totp_change(self):
+    def test_uncertain_cleanup_aborts_without_retry_or_totp_rotation(self):
         result, _ = self._run(cleanup_result={
             "status": "uncertain", "passkeys_removed": True, "logout_all_confirmed": False,
             "removed_count": 1, "error": "Không rõ kết quả đăng xuất", "retryable": False,
@@ -158,13 +141,13 @@ class TwofaCleanupOrchestrationTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertFalse(result["retryable"])
         self.assertEqual(result["security_cleanup"]["status"], "uncertain")
+        self.assertNotIn("rotate", self.events)
 
-    def test_missing_totp_persistence_stops_post_auth_and_security_cleanup(self):
+    def test_missing_totp_persistence_stops_post_auth(self):
         result, _ = self._run(persist_twofa=False)
         self.assertFalse(result["ok"])
         self.assertFalse(result["retryable"])
         self.assertNotIn("post_auth", self.events)
-        self.assertNotIn("security_cleanup", self.events)
 
     def test_completed_cleanup_only_result_still_marks_rotation_skipped(self):
         account = {

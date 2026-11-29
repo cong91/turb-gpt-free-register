@@ -5,9 +5,12 @@ import logging
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from core import db
+from core import db, twofa_change_cleanup
+from core.browser_chatgpt_session import _read_chatgpt_session_once
 from core.browser_profile import configured_browser_profile_provider, open_browser_profile
+from core.browser_session_cookies import capture_browser_cookies
 from core.email_change import EmailChangeConfirmationError, EmailChangeInput, change_email_in_browser
+from core.personal_info_security_cleanup import run_pre_change_security_cleanup
 from core.rotating_proxy_runtime import (
     EMAIL_CHANGE_PROXY_SCOPE,
     prepare_rotating_proxy_lanes,
@@ -51,8 +54,48 @@ def run_email_change(
                     "error": "Skyvern không hỗ trợ route proxy hiện tại; chưa bắt đầu đổi email. Hãy chọn route direct rõ ràng hoặc provider hỗ trợ proxy.",
                 }
             profile = open_browser_profile(proxy=active_proxy) if active_proxy is not None else open_browser_profile()
-            result = change_email_in_browser(profile.driver, item, keep_session=login_codex_after_change)
+            # Phase 1: Login -> remove all passkeys -> logout all devices BEFORE changing email.
+            pre_cleanup = run_pre_change_security_cleanup(
+                profile.driver,
+                email=item.old_email,
+                password=item.password,
+                totp_secret=item.totp_secret,
+            )
+            if (
+                pre_cleanup.get("status") != "complete"
+                or pre_cleanup.get("passkeys_removed") is not True
+                or pre_cleanup.get("logout_all_confirmed") is not True
+            ):
+                diag = str(pre_cleanup.get("diagnostic_code") or pre_cleanup.get("error") or "cleanup_failed")
+                result = {
+                    "ok": False,
+                    "persisted": False,
+                    "old_email": item.old_email,
+                    "new_email": item.new_email,
+                    "browser_provider": profile.provider,
+                    "security_cleanup_required": True,
+                    "security_cleanup": pre_cleanup,
+                    "diagnostic_code": diag,
+                    "retryable": pre_cleanup.get("retryable") is True,
+                    "error": diag,
+                }
+                last_result = result
+                if login_codex_after_change:
+                    from core.personal_info_codex import skipped_personal_info_codex
+
+                    result["codex"] = skipped_personal_info_codex(
+                        item.new_email,
+                        "Bỏ qua: dọn dẹp bảo mật trước khi đổi email chưa hoàn tất.",
+                    )
+                if not result.get("retryable") or attempt + 1 >= _EMAIL_CHANGE_RESTART_ATTEMPTS:
+                    return result
+                continue
+
+            # Phase 2: Fresh login -> change email -> keep session alive to save live token & cookies.
+            result = change_email_in_browser(profile.driver, item, keep_session=True)
             result["browser_provider"] = profile.provider
+            result["security_cleanup_required"] = True
+            result["security_cleanup"] = pre_cleanup
             last_result = result
             if not bool(result.get("ok")):
                 result.setdefault("persisted", False)
@@ -66,12 +109,39 @@ def run_email_change(
                 if not result.get("retryable", True) or attempt + 1 >= _EMAIL_CHANGE_RESTART_ATTEMPTS:
                     return result
                 continue
+
+            fresh_access_token = ""
             try:
-                persisted = db.update_account_email(item.old_email, item.new_email)
+                session = _read_chatgpt_session_once(profile.driver)
+                user = session.get("user") if isinstance(session, dict) else None
+                session_email = str(user.get("email") or "").strip().casefold() if isinstance(user, dict) else ""
+                candidate_token = str(session.get("accessToken") or "").strip() if isinstance(session, dict) else ""
+                if candidate_token and session_email == item.new_email.strip().casefold():
+                    fresh_access_token = candidate_token
+                else:
+                    fresh_access_token = twofa_change_cleanup.ensure_browser_identity(
+                        profile.driver,
+                        email=item.new_email,
+                        password=item.password,
+                        totp_secret=item.totp_secret,
+                    )
+            except Exception as exc:  # noqa: BLE001 - email change already succeeded remotely.
+                logger.warning("[EmailChange] Không lấy lại được accessToken sau khi đổi email: %s", type(exc).__name__)
+            session_cookies = capture_browser_cookies(profile.driver)
+
+            try:
+                persisted = db.update_account_email(
+                    item.old_email,
+                    item.new_email,
+                    access_token=fresh_access_token or None,
+                    session_cookies=session_cookies or None,
+                )
             except Exception as exc:
                 persisted = False
                 result["warning"] = _redacted_error(exc, item)
             result["persisted"] = persisted
+            result["access_token_saved"] = bool(persisted and fresh_access_token)
+            result["cookies_saved"] = bool(persisted and session_cookies)
             if persisted:
                 try:
                     updated = db.get_account_by_email(item.new_email)

@@ -224,10 +224,17 @@ def _run_plan_check(
             logger.info("[Plan] network=%s lane=%s", network_mode, proxy_lane_id or "thread")
             plan_proxy = "" if network_mode == "nordvpn_system" else active_proxy
             _wait_for_rate_slot()
-            plan_kwargs = {
+            plan_kwargs: dict[str, object] = {
                 "proxy": plan_proxy,
                 "timezone_offset_min": timezone_offset_min,
             }
+            try:
+                stored_account = db.get_account(account_id)
+                stored_cookies = stored_account.get("session_cookies") if isinstance(stored_account, dict) else None
+                if isinstance(stored_cookies, list) and stored_cookies:
+                    plan_kwargs["session_cookies"] = stored_cookies
+            except Exception:  # noqa: BLE001 - saved cookies are optional enrichment.
+                logger.debug("Không đọc được session_cookies đã lưu cho account_id=%s", account_id)
             _require_current_token(account_id, email, access_token, token_generation)
             result = check_account_plan(access_token, **plan_kwargs)
             recheck_delay = _registration_recheck_delay()
@@ -250,8 +257,7 @@ def _run_plan_check(
                 _require_current_token(account_id, email, access_token, token_generation)
                 recheck_result = check_account_plan(
                     access_token,
-                    proxy=plan_proxy,
-                    timezone_offset_min=timezone_offset_min,
+                    **plan_kwargs,
                     max_attempts=1,
                 )
                 if recheck_result.get("ok"):
@@ -286,8 +292,7 @@ def _run_plan_check(
                     _require_current_token(account_id, email, access_token, token_generation)
                     promotion_recheck = check_account_plan(
                         access_token,
-                        proxy=plan_proxy,
-                        timezone_offset_min=timezone_offset_min,
+                        **plan_kwargs,
                         max_attempts=1,
                     )
                     if promotion_recheck.get("ok"):

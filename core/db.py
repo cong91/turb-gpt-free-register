@@ -1593,7 +1593,7 @@ def _save_account_snapshot_rows(
                 "twofa_change_purpose", "twofa_change_credential_generation", "twofa_cleanup_claim_hash",
                 "twofa_cleanup_credential_generation", "credential_generation",
                 "twofa_activation_not_submitted", "token_generation", "access_token",
-                "token_expired", "token_expires_at",
+                "token_expired", "token_expires_at", "session_cookies", "session_cookies_updated_at",
             }
             claimed = (
                 "twofa_change_in_flight" in existing
@@ -2401,17 +2401,27 @@ def get_account_token_snapshot(acc_id: int, *, expected_email: str) -> dict | No
 def update_account_access_token(
     acc_id: int | None = None, email: str | None = None, *, access_token: str,
     expected_email: str, expected_token_generation: str | None,
+    session_cookies: list[dict] | None = None,
 ) -> bool:
-    """Replace a token only if its pre-operation identity and epoch still match."""
+    """Replace a token (and optional browser session cookies) if identity and epoch match."""
     token = str(access_token or "").strip()
     if not token:
         return False
+    cookies = list(session_cookies) if isinstance(session_cookies, list) and session_cookies else None
     def mutate(row: dict, conn: sqlite3.Connection) -> bool:
         if not _token_snapshot_matches(row, conn, expected_email=expected_email,
                                        expected_token_generation=expected_token_generation):
             return False
-        row.update({"access_token": token, "token_expired": False, "token_expires_at": None,
-                    "token_generation": uuid.uuid4().hex})
+        updates: dict = {
+            "access_token": token,
+            "token_expired": False,
+            "token_expires_at": None,
+            "token_generation": uuid.uuid4().hex,
+        }
+        if cookies is not None:
+            updates["session_cookies"] = cookies
+            updates["session_cookies_updated_at"] = _now()
+        row.update(updates)
         return True
     with _LOCK:
         saved = _mutate_account_row(acc_id=acc_id, email=email, mutator=mutate, connection_mutator=True)
@@ -2443,6 +2453,8 @@ def clear_account_access_token_if_matches(acc_id: int, *, expected_access_token:
             row["access_token"] = ""
             row["token_expired"] = True
             row["token_expires_at"] = None
+            row.pop("session_cookies", None)
+            row.pop("session_cookies_updated_at", None)
             _persist_account_row(conn, row, target_id)
             conn.commit()
         except Exception:
@@ -3643,8 +3655,14 @@ def get_personal_info_change_export_snapshot(
     return _personal_info_change_store().export_snapshot(batch_id, expected_revision=expected_revision)
 
 
-def update_account_email(old_email: str, new_email: str) -> bool:
-    """Atomically replace an account email and refresh its persisted export line.
+def update_account_email(
+    old_email: str,
+    new_email: str,
+    *,
+    access_token: str | None = None,
+    session_cookies: list[dict] | None = None,
+) -> bool:
+    """Atomically replace an account email, optional live token/cookies, and refresh its export line.
 
     A successful rename also clears the archived flag so the renamed row stays
     visible under the new email instead of disappearing from default views.
@@ -3652,6 +3670,8 @@ def update_account_email(old_email: str, new_email: str) -> bool:
     old_key = str(old_email or "").strip().casefold()
     new_value = str(new_email or "").strip()
     new_key = new_value.casefold()
+    token = str(access_token or "").strip()
+    cookies = list(session_cookies) if isinstance(session_cookies, list) and session_cookies else None
     if not old_key or not new_key:
         raise ValueError("account email is required")
     if old_key == new_key:
@@ -3663,15 +3683,31 @@ def update_account_email(old_email: str, new_email: str) -> bool:
             return False
         if any(str(item.get("email") or "").strip().casefold() == new_key for item in rows):
             raise ValueError("target email already exists")
+        now = _now()
         row["previous_email"] = str(row.get("email") or old_email)
         row["email"] = new_value
         row["original_email_line"] = new_value
-        row["updated_at"] = _now()
+        row["updated_at"] = now
         if row.get("archived"):
             row["archived"] = False
             row["archived_at"] = None
         row["copy_line"] = _account_line(row)
+        acc_id = int(row.get("id") or 0)
         _save_accounts(rows)
+        if acc_id and (token or cookies is not None):
+            def _update_session(stored_row: dict, _conn: sqlite3.Connection) -> bool:
+                if token:
+                    stored_row["access_token"] = token
+                    stored_row["token_expired"] = False
+                    stored_row["token_expires_at"] = None
+                    stored_row["token_generation"] = uuid.uuid4().hex
+                if cookies is not None:
+                    stored_row["session_cookies"] = cookies
+                    stored_row["session_cookies_updated_at"] = now
+                return True
+
+            if _mutate_account_row(acc_id=acc_id, mutator=_update_session, connection_mutator=True):
+                _sync_account_exports_after_row_update()
         return True
 
 

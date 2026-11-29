@@ -547,7 +547,11 @@ def create_app(auth_code: str | None = None) -> Flask:
         }
         if registration_driver_filter:
             list_kwargs["registration_driver_filter"] = registration_driver_filter
-        return jsonify(db.list_accounts(**list_kwargs))
+        accounts = [
+            {k: v for k, v in row.items() if k not in {"session_cookies", "session_cookies_updated_at"}}
+            for row in db.list_accounts(**list_kwargs)
+        ]
+        return jsonify(accounts)
 
     @app.get("/api/accounts/filtered-ids")
     def api_accounts_filtered_ids():

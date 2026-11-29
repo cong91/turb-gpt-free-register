@@ -434,7 +434,7 @@ class TwofaPersistence:
         activation_not_submitted: bool = False, claim_owner_id: str | None = None,
         rotation_owner_id: str | None = None, expected_email: str | None = None,
         expected_totp_secret: str | None = None, expected_generation: str | None = None,
-        access_token: str | None = None,
+        access_token: str | None = None, session_cookies: list[dict] | None = None,
     ) -> bool:
         """Commit an owned rotation or a non-rotation result fenced against existing generations."""
         if activation_not_submitted and (status != "failed" or totp_secret or security_cleanup is not None):
@@ -443,13 +443,24 @@ class TwofaPersistence:
         cleanup = sanitize_cleanup(security_cleanup, now=db._now()) if security_cleanup is not None else None
         owner = str(rotation_owner_id or "").strip()
         cleanup_owner = str(claim_owner_id or "").strip()
+        cleanup_complete = bool(
+            cleanup is not None
+            and cleanup.get("status") == "complete"
+            and cleanup.get("passkeys_removed") is True
+            and cleanup.get("logout_all_confirmed") is True
+        )
         if security_cleanup is not None and (
-            cleanup is None or cleanup.get("status") != "pending" or not owner or not cleanup_owner
+            cleanup is None
+            or cleanup.get("status") not in {"pending", "complete"}
+            or (cleanup.get("status") == "pending" and not cleanup_owner)
+            or (cleanup.get("status") == "complete" and not cleanup_complete)
+            or not owner
             or status != "active" or not _secret(totp_secret)
         ):
             return False
         if claim_owner_id is not None and not cleanup_owner:
             return False
+        cookies = list(session_cookies) if isinstance(session_cookies, list) and session_cookies else None
         db._ensure_sqlite()
         with db._LOCK, closing(db._sqlite_conn()) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -496,6 +507,9 @@ class TwofaPersistence:
                     if token:
                         row.update({"access_token": token, "token_expired": False, "token_expires_at": None,
                                     "token_generation": uuid.uuid4().hex})
+                    if cookies is not None:
+                        row["session_cookies"] = cookies
+                        row["session_cookies_updated_at"] = db._now()
                     cleanup["access_token_saved"] = bool(token)
                     row["twofa_security_cleanup"] = cleanup
                     row.pop("twofa_change_in_flight", None)
@@ -506,12 +520,16 @@ class TwofaPersistence:
                     # Capture any credential revision and cleanup ownership before
                     # the single account-row write visible to other observers.
                     db._prepare_account_credential_generation(row, previous_row)
-                    row["twofa_cleanup_credential_generation"] = row["credential_generation"]
-                    conn.execute(
-                        "INSERT INTO twofa_security_cleanup_claims(account_id,owner_id,stage,claimed_at) VALUES(?,?,?,?)",
-                        (int(acc_id), cleanup_owner, "pending", db._now()),
-                    )
-                    row["twofa_cleanup_claim_hash"] = _owner_hash(cleanup_owner)
+                    if cleanup_complete:
+                        row.pop("twofa_cleanup_claim_hash", None)
+                        row.pop("twofa_cleanup_credential_generation", None)
+                    else:
+                        row["twofa_cleanup_credential_generation"] = row["credential_generation"]
+                        conn.execute(
+                            "INSERT INTO twofa_security_cleanup_claims(account_id,owner_id,stage,claimed_at) VALUES(?,?,?,?)",
+                            (int(acc_id), cleanup_owner, "pending", db._now()),
+                        )
+                        row["twofa_cleanup_claim_hash"] = _owner_hash(cleanup_owner)
                 elif activation_not_submitted:
                     row["twofa_activation_not_submitted"] = True
                     row.pop("twofa_change_in_flight", None)
@@ -528,10 +546,12 @@ class TwofaPersistence:
                     allow_credential_change=cleanup is not None and bool(owner),
                 )
                 conn.commit()
-                return True
             except Exception:
                 conn.rollback()
                 raise
+        if cleanup_complete:
+            db._sync_account_exports_after_row_update()
+        return True
 
     def claim_twofa_security_cleanup(
         self, acc_id: int, *, stage: str, owner_id: str, expected_email: str,
@@ -673,6 +693,8 @@ class TwofaPersistence:
                     row["token_expired"] = True
                     row["token_expires_at"] = None
                     row["token_generation"] = uuid.uuid4().hex
+                    row.pop("session_cookies", None)
+                    row.pop("session_cookies_updated_at", None)
                 row["twofa_security_cleanup"] = cleanup
                 conn.execute("UPDATE twofa_security_cleanup_claims SET stage=? WHERE account_id=? AND owner_id=?",
                              (status, int(acc_id), claim_owner_id))

@@ -164,9 +164,24 @@ class BrowserEmailChangeRunnerTests(unittest.TestCase):
             patch.object(browser_email_change, "open_browser_profile", return_value=profile),
             patch.object(
                 browser_email_change,
+                "run_pre_change_security_cleanup",
+                return_value={
+                    "status": "complete",
+                    "passkeys_removed": True,
+                    "logout_all_confirmed": True,
+                    "removed_count": 0,
+                    "error": None,
+                    "retryable": False,
+                },
+            ),
+            patch.object(
+                browser_email_change,
                 "change_email_in_browser",
                 return_value={"ok": True, "old_email": item.old_email, "new_email": item.new_email},
             ),
+            patch.object(browser_email_change, "_read_chatgpt_session_once", return_value={}),
+            patch.object(browser_email_change.twofa_change_cleanup, "ensure_browser_identity", return_value=""),
+            patch.object(browser_email_change, "capture_browser_cookies", return_value=[]),
             patch.object(browser_email_change.db, "update_account_email", return_value=True) as update_email,
             patch.object(
                 browser_email_change.db,
@@ -181,7 +196,7 @@ class BrowserEmailChangeRunnerTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(result["persisted"])
         self.assertEqual(result["account_id"], 77)
-        update_email.assert_called_once_with(item.old_email, item.new_email)
+        update_email.assert_called_once_with(item.old_email, item.new_email, access_token=None, session_cookies=None)
         mark_used.assert_called_once_with(item.new_email, "used", "account email changed")
         profile.close.assert_called_once_with()
         profile.cleanup.assert_called_once_with()
@@ -197,7 +212,22 @@ class BrowserEmailChangeRunnerTests(unittest.TestCase):
         with (
             patch.object(browser_email_change, "resolve_rotating_proxy", return_value=None),
             patch.object(browser_email_change, "open_browser_profile", return_value=profile) as open_profile,
+            patch.object(
+                browser_email_change,
+                "run_pre_change_security_cleanup",
+                return_value={
+                    "status": "complete",
+                    "passkeys_removed": True,
+                    "logout_all_confirmed": True,
+                    "removed_count": 0,
+                    "error": None,
+                    "retryable": False,
+                },
+            ),
             patch.object(browser_email_change, "change_email_in_browser", return_value={"ok": True}) as change,
+            patch.object(browser_email_change, "_read_chatgpt_session_once", return_value={}),
+            patch.object(browser_email_change.twofa_change_cleanup, "ensure_browser_identity", return_value=""),
+            patch.object(browser_email_change, "capture_browser_cookies", return_value=[]),
             patch.object(browser_email_change.db, "update_account_email", return_value=True),
             patch.object(browser_email_change.db, "get_account_by_email", return_value={"id": 7}),
             patch.object(browser_email_change.db, "get_gmail_api_url_email_by_email", return_value=None),
@@ -228,7 +258,22 @@ class BrowserEmailChangeRunnerTests(unittest.TestCase):
         with (
             patch.object(browser_email_change, "resolve_rotating_proxy", return_value=None),
             patch.object(browser_email_change, "open_browser_profile", return_value=profile),
+            patch.object(
+                browser_email_change,
+                "run_pre_change_security_cleanup",
+                return_value={
+                    "status": "complete",
+                    "passkeys_removed": True,
+                    "logout_all_confirmed": True,
+                    "removed_count": 0,
+                    "error": None,
+                    "retryable": False,
+                },
+            ),
             patch.object(browser_email_change, "change_email_in_browser", return_value={"ok": True}) as change,
+            patch.object(browser_email_change, "_read_chatgpt_session_once", return_value={}),
+            patch.object(browser_email_change.twofa_change_cleanup, "ensure_browser_identity", return_value=""),
+            patch.object(browser_email_change, "capture_browser_cookies", return_value=[]),
             patch.object(browser_email_change.db, "update_account_email", return_value=False),
             patch.object(browser_email_change.db, "get_gmail_api_url_email_by_email", return_value=None),
             patch("core.personal_info_codex.skipped_personal_info_codex", side_effect=RuntimeError("password-secret")),
@@ -315,10 +360,25 @@ class EmailChangeRecoveryTests(unittest.TestCase):
             patch("config.proxy.ROTATING_PROXY_ENABLED", True),
             patch.object(browser_email_change, "resolve_rotating_proxy", return_value="http://proxy:1") as resolve,
             patch.object(browser_email_change, "open_browser_profile", side_effect=[first, second]),
+            patch.object(
+                browser_email_change,
+                "run_pre_change_security_cleanup",
+                return_value={
+                    "status": "complete",
+                    "passkeys_removed": True,
+                    "logout_all_confirmed": True,
+                    "removed_count": 0,
+                    "error": None,
+                    "retryable": False,
+                },
+            ),
             patch.object(browser_email_change, "change_email_in_browser", side_effect=[
                 {"ok": False, "retryable": True, "error": "reauth_required"},
                 {"ok": True},
             ]),
+            patch.object(browser_email_change, "_read_chatgpt_session_once", return_value={}),
+            patch.object(browser_email_change.twofa_change_cleanup, "ensure_browser_identity", return_value=""),
+            patch.object(browser_email_change, "capture_browser_cookies", return_value=[]),
             patch.object(browser_email_change.db, "update_account_email", return_value=True),
             patch.object(browser_email_change.db, "get_account_by_email", return_value={"id": 7}),
             patch.object(browser_email_change.db, "get_gmail_api_url_email_by_email", return_value=None),

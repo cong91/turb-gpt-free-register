@@ -198,8 +198,8 @@ class TwofaRunnerTests(unittest.TestCase):
         self.assertTrue(result["security_cleanup"]["logout_all_confirmed"])
         self.assertEqual(stored["twofa_security_cleanup"]["status"], "complete")
         self.assertNotIn("twofa_change_in_flight", stored)
-        self.assertEqual(stored["access_token"], "")
-        self.assertTrue(stored["token_expired"])
+        self.assertEqual(stored["access_token"], "fresh-token")
+        self.assertFalse(stored.get("token_expired"))
         plan_check.assert_called_once()
         self.assertEqual(result["plan_check"]["status"], "success")
 
@@ -356,7 +356,7 @@ class TwofaRunnerTests(unittest.TestCase):
             profile.driver,
             item,
             proxy=None,
-            access_token="stored-token",
+            access_token="",
             allow_oauth_fallback=True,
             keep_session=True,
         )
@@ -693,7 +693,7 @@ class TwofaRunnerTests(unittest.TestCase):
                 "new_totp_secret": "mzxw6===", "access_token": "fresh-token",
             }) as change,
             patch("core.browser_twofa_change.db.update_account_2fa") as persist,
-            patch("core.browser_twofa_change.security_cleanup.run_twofa_security_cleanup") as cleanup,
+            patch("core.browser_twofa_change.twofa_change_cleanup.run_cleanup") as post_cleanup,
         ):
             result = run_twofa_change(item)
 
@@ -704,7 +704,7 @@ class TwofaRunnerTests(unittest.TestCase):
         self.assertEqual(result["diagnostic_code"], "twofa_secret_unchanged")
         change.assert_called_once()
         persist.assert_not_called()
-        cleanup.assert_not_called()
+        post_cleanup.assert_not_called()
         stored = db.get_account(account_id)
         self.assertEqual(stored["totp_secret"], "MZXW6")
         self.assertEqual(stored["twofa_status"], "active")

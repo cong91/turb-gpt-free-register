@@ -606,14 +606,13 @@ class _DurableClaimOrchestrationContracts(_DurableClaimContracts):
             stack.enter_context(patch.object(self.browser_twofa_change.twofa_change_post_auth, "run_twofa_post_auth", side_effect=post_auth))
             stack.enter_context(patch.object(self.cleanup, "ensure_browser_identity", return_value=_NEW_TOKEN))
             stack.enter_context(patch.object(self.browser_twofa_change.security_cleanup, "run_twofa_security_cleanup", return_value={
-                "status": "failed", "passkeys_removed": False, "logout_all_confirmed": False,
-                "removed_count": 0, "retryable": True,
+                "status": "complete", "passkeys_removed": True, "logout_all_confirmed": True,
+                "removed_count": 0, "error": None, "retryable": False,
             }))
             self.browser_twofa_change.run_twofa_change(item)
         self.assertEqual(observed["secret"], _NEW_SECRET)
-        self.assertEqual(observed["stage"], "pending")
-        self.assertTrue(observed["claim"], "fresh worker did not reserve cleanup before post-auth")
-        self.assertFalse(observed["retry"]["ok"])
+        self.assertEqual(observed["stage"], "complete")
+        self.assertFalse(observed["claim"], "completed Phase 1 cleanup should not leave a lingering cleanup claim")
         retry_profile.assert_not_called()
         retry_runner.assert_not_called()
 

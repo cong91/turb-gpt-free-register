@@ -14,6 +14,8 @@ from contextlib import ExitStack
 from core import browser_twofa_security_cleanup as security_cleanup
 from core import db, twofa_change_cleanup, twofa_change_post_auth
 from core.account_network import preferred_account_proxy
+from core.browser_session_cookies import capture_browser_cookies
+from core.personal_info_security_cleanup import run_pre_change_security_cleanup
 from core.twofa_diagnostics import safe_twofa_diagnostic_code
 from core.account_security import (
     TwofaChangeInput,
@@ -294,15 +296,20 @@ def _run_twofa_change(
     profile = None
     attempt_network: ExitStack | None = None
     try:
+        def report_cleanup(detail: str) -> None:
+            _notify_progress(progress_callback, progress_index, {"status": "running", "detail": detail})
+
         _notify_progress(
             progress_callback,
             progress_index,
-            {"status": "running", "detail": "Đang đăng nhập và đổi 2FA"},
+            {"status": "running", "detail": "Đang đăng nhập và dọn bảo mật (xóa passkey, đăng xuất mọi thiết bị)"},
         )
         result: dict[str, object] | None = None
         browser_provider = ""
         last_error = ""
         last_access_token = ""
+        pre_cleanup: dict[str, object] | None = None
+        session_cookies: list[dict[str, object]] = []
         for browser_attempt in range(1, _TWOFA_CHANGE_BROWSER_RESTART_ATTEMPTS + 1):
             profile = None
             attempt_network = ExitStack()
@@ -328,23 +335,67 @@ def _run_twofa_change(
                         "Skyvern không hỗ trợ route proxy hiện tại; không thể bắt đầu đổi 2FA khi chưa có phiên direct được chọn rõ ràng"
                     )
                 browser_provider = str(getattr(profile, "provider", "") or "")
-                # Try one stored token, then one credential login in this same
-                # profile. The security layer owns that fallback boundary.
-                change_kwargs = {
-                    "proxy": active_proxy,
-                    "access_token": last_access_token or stored_access_token,
-                    "allow_oauth_fallback": True,
-                    # Keep the authenticated session alive so the plan check can
-                    # reuse this browser after the TOTP change completes.
-                    "keep_session": True,
-                }
-                if resume_after_remote_disable:
-                    change_kwargs["resume_after_remote_disable"] = True
-                remote_started = True
-                result = change_twofa_in_browser(profile.driver, item, **change_kwargs)
-                last_error = str(result.get("error") or "")
-                last_access_token = str(result.get("access_token") or "").strip() or last_access_token
-                remote_disabled_seen = remote_disabled_seen or bool(result.get("remote_disabled"))
+                # Phase 1: Login -> remove all passkeys -> logout all devices BEFORE touching 2FA.
+                pre_cleanup_ok = True
+                if not resume_after_remote_disable:
+                    pre_cleanup = run_pre_change_security_cleanup(
+                        profile.driver,
+                        email=item.email,
+                        password=item.password,
+                        totp_secret=item.current_totp_secret,
+                        cleanup_runner=security_cleanup.run_twofa_security_cleanup,
+                        progress=report_cleanup,
+                    )
+                    logger.info(
+                        "[2FA] Kết quả dọn bảo mật trước khi đổi 2FA: account_id=%s status=%s passkeys_removed=%s logout_all_confirmed=%s",
+                        account_id,
+                        pre_cleanup.get("status") if isinstance(pre_cleanup.get("status"), str) else "unknown",
+                        pre_cleanup.get("passkeys_removed") is True,
+                        pre_cleanup.get("logout_all_confirmed") is True,
+                    )
+                    if (
+                        pre_cleanup.get("status") != "complete"
+                        or pre_cleanup.get("passkeys_removed") is not True
+                        or pre_cleanup.get("logout_all_confirmed") is not True
+                    ):
+                        diag = str(pre_cleanup.get("diagnostic_code") or pre_cleanup.get("error") or "cleanup_failed")
+                        last_error = diag
+                        result = {
+                            "ok": False,
+                            "email": item.email,
+                            "remote_disabled": False,
+                            "remote_change_not_started": True,
+                            "twofa_updated": False,
+                            "security_cleanup_required": False,
+                            "security_cleanup": pre_cleanup,
+                            "diagnostic_code": diag,
+                            "retryable": pre_cleanup.get("retryable") is True,
+                            "error": diag,
+                        }
+                        pre_cleanup_ok = False
+                    else:
+                        _notify_progress(
+                            progress_callback,
+                            progress_index,
+                            {"status": "running", "detail": "Đã xóa passkey và đăng xuất mọi thiết bị; đang đăng nhập lại và đổi 2FA"},
+                        )
+                if pre_cleanup_ok:
+                    # Phase 2: Fresh login -> rotate 2FA -> keep live session to save token & cookies.
+                    change_kwargs = {
+                        "proxy": active_proxy,
+                        "access_token": "" if pre_cleanup is not None else (last_access_token or stored_access_token),
+                        "allow_oauth_fallback": True,
+                        "keep_session": True,
+                    }
+                    if resume_after_remote_disable:
+                        change_kwargs["resume_after_remote_disable"] = True
+                    remote_started = True
+                    result = change_twofa_in_browser(profile.driver, item, **change_kwargs)
+                    last_error = str(result.get("error") or "")
+                    last_access_token = str(result.get("access_token") or "").strip() or last_access_token
+                    remote_disabled_seen = remote_disabled_seen or bool(result.get("remote_disabled"))
+                    if bool(result.get("ok")) and not resume_after_remote_disable:
+                        session_cookies = capture_browser_cookies(profile.driver)
             except Exception as exc:  # noqa: BLE001 - retry browser startup/flow failures.
                 last_error = _redacted_error(f"{type(exc).__name__}: {exc}", item)
                 result = {
@@ -459,7 +510,30 @@ def _run_twofa_change(
                 "error": "The newly enrolled TOTP secret matched the previous secret; manual reconciliation required",
             })
             return result
-        cleanup_owner = uuid.uuid4().hex
+        pre_cleanup_complete = bool(
+            isinstance(pre_cleanup, dict)
+            and pre_cleanup.get("status") == "complete"
+            and pre_cleanup.get("passkeys_removed") is True
+            and pre_cleanup.get("logout_all_confirmed") is True
+        )
+        cleanup_owner = "" if pre_cleanup_complete else uuid.uuid4().hex
+        cleanup_payload = (
+            {
+                "status": "complete",
+                "passkeys_removed": True,
+                "logout_all_confirmed": True,
+                "removed_count": int(pre_cleanup.get("removed_count") or 0) if isinstance(pre_cleanup, dict) else 0,
+                "access_token_saved": bool(access_token),
+            }
+            if pre_cleanup_complete
+            else {
+                "status": "pending",
+                "passkeys_removed": False,
+                "logout_all_confirmed": False,
+                "removed_count": 0,
+                "access_token_saved": bool(access_token),
+            }
+        )
         try:
             persisted = db.update_account_2fa(
                 account_id,
@@ -469,12 +543,9 @@ def _run_twofa_change(
                 registration_password=item.password,
                 rotation_owner_id=rotation_owner, expected_email=item.email,
                 expected_totp_secret=snapshot_secret, expected_generation=rotation_generation,
-                claim_owner_id=cleanup_owner, access_token=access_token,
-                security_cleanup={
-                    "status": "pending", "passkeys_removed": False,
-                    "logout_all_confirmed": False, "removed_count": 0,
-                    "access_token_saved": bool(access_token),
-                },
+                claim_owner_id=cleanup_owner or None, access_token=access_token,
+                session_cookies=session_cookies or None,
+                security_cleanup=cleanup_payload,
             )
         except Exception as exc:  # noqa: BLE001 - remote result must remain visible.
             persisted = False
@@ -482,6 +553,7 @@ def _run_twofa_change(
         result["persisted"] = persisted
         token_persisted = bool(persisted and access_token)
         result["access_token_saved"] = token_persisted
+        result["cookies_saved"] = bool(persisted and session_cookies)
         result["twofa_updated"] = True
         result["security_cleanup_required"] = True
         if not persisted:
@@ -499,8 +571,8 @@ def _run_twofa_change(
             return result
 
         logger.info(
-            "[2FA] Đã ghi nhận xoay TOTP mới: account_id=%s stage=rotation_persisted remote_disabled=%s",
-            account_id, result.get("remote_disabled") is True,
+            "[2FA] Đã ghi nhận xoay TOTP mới: account_id=%s stage=rotation_persisted remote_disabled=%s token_saved=%s cookies_saved=%s",
+            account_id, result.get("remote_disabled") is True, token_persisted, result["cookies_saved"],
         )
 
         try:
@@ -517,10 +589,22 @@ def _run_twofa_change(
                 progress_index=progress_index,
                 result=result,
             )
-        except Exception:  # noqa: BLE001 - cleanup remains mandatory after follow-up errors.
+        except Exception:  # noqa: BLE001 - post-auth errors must not undo rotation.
             logger.error("Tác vụ tiếp theo sau xác thực 2FA thất bại")
             if login_codex_after_change:
                 twofa_change_post_auth.record_failed_codex(item.email, result)
+
+        if pre_cleanup_complete:
+            result["security_cleanup"] = {
+                **pre_cleanup,
+                "access_token_saved": token_persisted,
+            }
+            if not token_persisted:
+                result["ok"] = False
+                result["retryable"] = False
+                result["diagnostic_code"] = "access_token_not_saved"
+                result["error"] = "Không thể xác nhận trạng thái lưu access token"
+            return result
 
         if not token_persisted:
             released = twofa_change_cleanup.release_claim(
@@ -537,9 +621,6 @@ def _run_twofa_change(
                 account_id,
             )
             return result
-
-        def report_cleanup(detail: str) -> None:
-            _notify_progress(progress_callback, progress_index, {"status": "running", "detail": detail})
 
         cleanup = twofa_change_cleanup.run_cleanup(
             profile.driver, account_id=account_id, email=item.email,

@@ -7,15 +7,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 
 from core import db, password_change_recovery
+from core.browser_session_cookies import capture_browser_cookies
 from core.browser_transport import BrowserPageTransport
 from core.account_network import preferred_account_proxy
 from core.browser_profile import configured_browser_profile_provider, open_browser_profile
 from core.password_change import (
     PasswordChangeInput,
+    _ensure_password_change_session,
     _redacted_error,
     change_password_in_browser,
     resolve_password_change_input,
 )
+from core.personal_info_security_cleanup import run_pre_change_security_cleanup
 from core.rotating_proxy_runtime import (
     PASSWORD_CHANGE_PROXY_SCOPE,
     prepare_rotating_proxy_lanes,
@@ -140,7 +143,6 @@ def run_password_change(
             "retryable": False,
             "error": "Không thể xác minh quyền phiên trước khi đổi mật khẩu",
         }
-    stored_access_token = str(token_snapshot.get("access_token") or "").strip()
     token_generation = token_snapshot.get("token_generation")
     try:
         password_change_recovery.stage(account_id, item.new_password)
@@ -157,15 +159,20 @@ def run_password_change(
     profile = None
     attempt_network: ExitStack | None = None
     try:
+        def report_cleanup(detail: str) -> None:
+            _notify_progress(progress_callback, progress_index, {"status": "running", "detail": detail})
+
         _notify_progress(
             progress_callback,
             progress_index,
-            {"status": "running", "detail": "Đang đăng nhập và đổi mật khẩu"},
+            {"status": "running", "detail": "Đang đăng nhập và dọn bảo mật (xóa passkey, đăng xuất mọi thiết bị)"},
         )
         result: dict[str, object] | None = None
         browser_provider = ""
         last_error = ""
         last_access_token = ""
+        pre_cleanup: dict[str, object] | None = None
+        session_cookies: list[dict[str, object]] = []
         for browser_attempt in range(1, _PASSWORD_CHANGE_BROWSER_RESTART_ATTEMPTS + 1):
             profile = None
             attempt_network = ExitStack()
@@ -188,18 +195,53 @@ def run_password_change(
                     else open_browser_profile()
                 )
                 browser_provider = str(getattr(profile, "provider", "") or "")
-                mutation_started = True
-                result = change_password_in_browser(
+                # Phase 1: Login -> remove all passkeys -> logout all devices BEFORE changing password.
+                pre_cleanup = run_pre_change_security_cleanup(
                     profile.driver,
-                    item,
-                    access_token=last_access_token or stored_access_token,
-                    allow_oauth_fallback=True,
-                    # Keep the authenticated session alive so the plan check can
-                    # reuse this browser after the password change completes.
-                    keep_session=True,
+                    email=item.email,
+                    password=item.current_password,
+                    totp_secret=item.totp_secret or "",
+                    progress=report_cleanup,
+                    login_fn=lambda drv: _ensure_password_change_session(drv, item, allow_oauth_fallback=True),
                 )
-                last_error = str(result.get("error") or "")
-                last_access_token = str(result.get("access_token") or "").strip() or last_access_token
+                if (
+                    pre_cleanup.get("status") != "complete"
+                    or pre_cleanup.get("passkeys_removed") is not True
+                    or pre_cleanup.get("logout_all_confirmed") is not True
+                ):
+                    diag = str(pre_cleanup.get("diagnostic_code") or pre_cleanup.get("error") or "cleanup_failed")
+                    last_error = diag
+                    result = {
+                        "ok": False,
+                        "email": item.email,
+                        "mode": item.mode,
+                        "security_cleanup_required": True,
+                        "security_cleanup": pre_cleanup,
+                        "diagnostic_code": diag,
+                        "retryable": pre_cleanup.get("retryable") is True,
+                        "error": diag,
+                    }
+                else:
+                    _notify_progress(
+                        progress_callback,
+                        progress_index,
+                        {"status": "running", "detail": "Đã xóa passkey và đăng xuất mọi thiết bị; đang đăng nhập lại và đổi mật khẩu"},
+                    )
+                    # Phase 2: Fresh login -> change password -> keep live session to save token & cookies.
+                    mutation_started = True
+                    result = change_password_in_browser(
+                        profile.driver,
+                        item,
+                        access_token="",
+                        allow_oauth_fallback=True,
+                        keep_session=True,
+                    )
+                    result["security_cleanup_required"] = True
+                    result["security_cleanup"] = pre_cleanup
+                    last_error = str(result.get("error") or "")
+                    last_access_token = str(result.get("access_token") or "").strip() or last_access_token
+                    if bool(result.get("ok")):
+                        session_cookies = capture_browser_cookies(profile.driver)
             except Exception as exc:  # noqa: BLE001 - retry browser startup/flow failures.
                 last_error = _redacted_error(f"{type(exc).__name__}: {exc}", item)
                 result = {
@@ -210,7 +252,7 @@ def run_password_change(
                     **({"retryable": False, "remote_state_uncertain": True} if mutation_started else {}),
                 }
             finally:
-                if not bool(result.get("ok")):
+                if result is None or not bool(result.get("ok")):
                     # Failed attempts tear down immediately; a successful attempt
                     # keeps the browser and proxy lease open for the plan check.
                     if profile is not None:
@@ -254,11 +296,13 @@ def run_password_change(
                     access_token=access_token,
                     expected_email=token_snapshot["email"],
                     expected_token_generation=token_generation,
+                    session_cookies=session_cookies or None,
                 )
             except Exception as exc:  # noqa: BLE001 - keep the change result visible.
                 token_persisted = False
                 result["warning"] = _redacted_error(str(exc).replace(access_token, "[redacted]"), item)
             result["access_token_saved"] = token_persisted
+            result["cookies_saved"] = bool(token_persisted and session_cookies)
             if not token_persisted:
                 result["warning"] = result.get("warning") or "access token persistence was not updated"
                 if result.get("ok"):

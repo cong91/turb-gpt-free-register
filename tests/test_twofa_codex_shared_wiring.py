@@ -153,18 +153,21 @@ class TwofaCodexSharedWiringTests(unittest.TestCase):
         )
         self.oauth = self.stack.enter_context(patch.object(self.codex_oauth, "run_codex_oauth", side_effect=oauth))
         self.cleanup = self.stack.enter_context(patch(
-            "core.browser_twofa_change.twofa_change_cleanup.run_cleanup",
-            return_value={
-                "status": "complete", "passkeys_removed": True, "logout_all_confirmed": True,
-                "removed_count": 0, "error": None, "retryable": False,
-            },
+            "core.browser_twofa_change.run_pre_change_security_cleanup",
+            side_effect=lambda *_a, **_k: (
+                self.events.append("pre_cleanup") or {
+                    "status": "complete", "passkeys_removed": True, "logout_all_confirmed": True,
+                    "removed_count": 0, "error": None, "retryable": False,
+                }
+            ),
+        ))
+        self.stack.enter_context(patch(
+            "core.browser_twofa_change.capture_browser_cookies",
+            return_value=[],
         ))
         return self.change.run_twofa_change(self.item, login_codex_after_change=True)
 
     def _assert_persist_claim(self):
-        owner = self.persist_twofa.call_args.kwargs["claim_owner_id"]
-        self.assertIsInstance(owner, str)
-        self.assertEqual(uuid.UUID(owner).hex, owner)
         self.persist_twofa.assert_called_once_with(
             7, status="active", totp_secret=self.new_totp, error=None,
             registration_password=self.password,
@@ -172,21 +175,24 @@ class TwofaCodexSharedWiringTests(unittest.TestCase):
             expected_email=self.email,
             expected_totp_secret=self.old_totp,
             expected_generation=self.rotation_generation,
-            claim_owner_id=owner,
+            claim_owner_id=None,
             access_token="fake-access-token",
+            session_cookies=None,
             security_cleanup={
-                "status": "pending", "passkeys_removed": False,
-                "logout_all_confirmed": False, "removed_count": 0,
+                "status": "complete", "passkeys_removed": True,
+                "logout_all_confirmed": True, "removed_count": 0,
                 "access_token_saved": True,
             },
         )
-        return owner
+        return None
 
     def _assert_change_dispatch(self, result):
         self.assertTrue(result["ok"])
         self.assertTrue(result["persisted"])
         self.assertEqual(self.account["totp_secret"], self.new_totp)
-        self.assertEqual(self.cleanup.call_args.kwargs["claim_owner_id"], self._assert_persist_claim())
+        self._assert_persist_claim()
+        self.cleanup.assert_called_once()
+        self.assertLess(self.events.index("pre_cleanup"), self.events.index("disable"))
         self.disable.assert_called_once_with(self.driver, access_token="fake-access-token")
         self.enroll.assert_called_once_with(
             self.driver, self.email, access_token="fake-access-token", retry_enroll=False,
@@ -271,14 +277,14 @@ class TwofaCodexSharedWiringTests(unittest.TestCase):
         self.assertEqual(result["codex"]["status"], "skipped")
         self.assertFalse(result["codex"]["ok"])
         self._assert_persist_claim()
-        self.cleanup.assert_not_called()
+        self.cleanup.assert_called_once()
         self.disable.assert_called_once()
         self.enroll.assert_called_once()
         self.verify.assert_not_called()
         self.oauth.assert_not_called()
         self.record_codex.assert_not_called()
         self.read_credential.assert_not_called()
-        self.assertEqual(self.events, ["disable", "enroll", "close", "cleanup", "proxy_release"])
+        self.assertEqual(self.events, ["pre_cleanup", "disable", "enroll", "close", "cleanup", "proxy_release"])
 
 
 if __name__ == "__main__":

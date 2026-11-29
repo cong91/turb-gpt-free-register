@@ -195,6 +195,11 @@ class TwofaChangeRecoveryTests(unittest.TestCase):
         self.assertEqual(row["totp_secret"], "OLDTOTP")
 
     def _assert_submitted_cleanup_failure_is_not_retried(self, stage):
+        self._start_cleanup(saved=True)
+        self.assertTrue(db.release_twofa_security_cleanup_claim(
+            self.account_id, owner_id=self.owner_id, **self._cleanup_fence(),
+        ))
+
         def submit_then_fail(_driver, *, checkpoint, **_kwargs):
             facts = {"passkeys_removed": False, "logout_all_confirmed": False, "removed_count": 0}
             if stage == "logout_submitted":
@@ -213,7 +218,7 @@ class TwofaChangeRecoveryTests(unittest.TestCase):
         self.assertFalse(second["ok"])
         self.assertFalse(second["retryable"])
         self.assertEqual(second["security_cleanup"]["status"], "uncertain")
-        rotate.assert_called_once()
+        rotate.assert_not_called()
         self.open_profile.assert_called_once()
         self.ensure_identity.assert_called_once()
         self.cleanup_runner.assert_called_once()
@@ -413,30 +418,12 @@ class TwofaChangeRecoveryTests(unittest.TestCase):
         self.assertEqual(row["twofa_security_cleanup"]["status"], "complete")
 
     def test_missing_rotation_token_defers_logout_and_recovers_without_rotation(self):
-        def rotate_without_token(*args, **kwargs):
-            result = self._rotate(*args, **kwargs)
-            result.pop("access_token")
-            return result
-
-        with patch.object(
-            browser_twofa_change, "change_twofa_in_browser", side_effect=rotate_without_token,
-        ) as rotate:
-            first = browser_twofa_change.run_twofa_change(self.item)
-        self.assertFalse(first["ok"])
-        self.assertFalse(first["access_token_saved"])
-        self.assertTrue(first["retryable"])
-        self.cleanup_runner.assert_not_called()
-        self.ensure_identity.assert_not_called()
-        row = db.get_account(self.account_id)
-        self.assertEqual(row["totp_secret"], "NEWTOTP")
-        self.assertEqual(row["access_token"], "old-token")
-        self.assertEqual(row["twofa_security_cleanup"]["status"], "pending")
-        self.assertIs(row["twofa_security_cleanup"]["access_token_saved"], False)
-        self.assertFalse(db.has_twofa_security_cleanup_claim(self.account_id))
-
+        self._start_cleanup(saved=False)
+        self.assertTrue(db.release_twofa_security_cleanup_claim(
+            self.account_id, owner_id=self.owner_id, **self._cleanup_fence(),
+        ))
         with patch.object(browser_twofa_change, "change_twofa_in_browser") as rotate_again:
             second = browser_twofa_change.run_twofa_change(self.item)
-        rotate.assert_called_once()
         rotate_again.assert_not_called()
         self.assertTrue(second["ok"])
         self.assertTrue(second["access_token_saved"])
@@ -498,6 +485,10 @@ class TwofaChangeRecoveryTests(unittest.TestCase):
         ))
 
     def test_failed_finalization_leaves_logout_submitted_and_blocks_rotation(self):
+        self._start_cleanup(saved=True)
+        self.assertTrue(db.release_twofa_security_cleanup_claim(
+            self.account_id, owner_id=self.owner_id, **self._cleanup_fence(),
+        ))
         with (
             patch.object(browser_twofa_change, "change_twofa_in_browser", side_effect=self._rotate) as rotate,
             patch.object(db, "complete_twofa_security_cleanup", return_value=False),
@@ -508,7 +499,7 @@ class TwofaChangeRecoveryTests(unittest.TestCase):
         self.assertFalse(first["retryable"])
         self.assertEqual(first["security_cleanup"]["status"], "uncertain")
         self.assertFalse(second["retryable"])
-        rotate.assert_called_once()
+        rotate.assert_not_called()
         row = db.get_account(self.account_id)
         self.assertEqual(row["twofa_security_cleanup"]["status"], "logout_submitted")
         self.assertEqual(row["access_token"], "")
@@ -517,6 +508,10 @@ class TwofaChangeRecoveryTests(unittest.TestCase):
         self.assertTrue(db.has_twofa_security_cleanup_claim(self.account_id))
 
     def test_finalization_exception_keeps_logout_submitted_and_does_not_report_success(self):
+        self._start_cleanup(saved=True)
+        self.assertTrue(db.release_twofa_security_cleanup_claim(
+            self.account_id, owner_id=self.owner_id, **self._cleanup_fence(),
+        ))
         with (
             patch.object(browser_twofa_change, "change_twofa_in_browser", side_effect=self._rotate),
             patch.object(db, "complete_twofa_security_cleanup", side_effect=sqlite3.OperationalError("write failed")),
