@@ -670,6 +670,7 @@ class RoxyBrowserClient:
         *,
         stop_check: Callable[[], None] | None = None,
         fresh_profile: bool = False,
+        headless: bool | None = None,
     ) -> RoxyOpenResult:
         one_profile = bool(getattr(_cfg, "ROXY_ONE_PROFILE_PER_ACCOUNT", True))
         configured_pid = self._normalize_profile_id(
@@ -710,13 +711,25 @@ class RoxyBrowserClient:
                 if proxy_info is not None:
                     self._verify_profile_proxy(pid, proxy_info)
 
-            return self._open_profile_by_id(pid, proxy, created_by_run=created_by_run)
+            return self._open_profile_by_id(
+                pid,
+                proxy,
+                created_by_run=created_by_run,
+                headless=headless,
+            )
         except Exception:
             if created_by_run and pid:
                 self.cleanup_profile(RoxyOpenResult(pid, {}, created_by_run=True))
             raise
 
-    def _open_profile_by_id(self, pid: str, proxy=None, *, created_by_run: bool) -> RoxyOpenResult:
+    def _open_profile_by_id(
+        self,
+        pid: str,
+        proxy=None,
+        *,
+        created_by_run: bool,
+        headless: bool | None = None,
+    ) -> RoxyOpenResult:
         """打开已存在的 Roxy 环境；open_profile 与 reopen_profile 共用。"""
         path = str(_cfg.ROXY_OPEN_PATH).format(profile_id=pid)
         params = dict(getattr(_cfg, "ROXY_OPEN_EXTRA_PARAMS", {}) or {})
@@ -735,7 +748,11 @@ class RoxyBrowserClient:
         _apply_data_saver_open_args(params)
         # ROXY_OPEN_HEADLESS 是显式开关，优先级应高于 ROXY_OPEN_EXTRA_PARAMS，
         # 否则 extra 里残留 headless=False 会导致 WebUI 保存无头后仍弹窗口。
-        params["headless"] = bool(getattr(_cfg, "ROXY_OPEN_HEADLESS", False))
+        params["headless"] = (
+            bool(getattr(_cfg, "ROXY_OPEN_HEADLESS", False))
+            if headless is None
+            else bool(headless)
+        )
         logger.info("[Roxy] Opening profile: headless=%s keep_open=%s", params.get("headless"), getattr(_cfg, "ROXY_KEEP_BROWSER_OPEN", False))
         result = self.request(
             _cfg.ROXY_OPEN_METHOD,

@@ -147,12 +147,16 @@ class BrowserUseClient:
             for key, value in payload["customProxy"].items()
             if key in {"host", "port"}
         }
+        raw_meta: dict[str, Any] = {"custom_proxy": safe_custom_proxy}
+        live_url = str(data.get("liveUrl") or data.get("live_url") or "").strip()
+        if live_url:
+            raw_meta["live_url"] = live_url
         return BrowserUseSession(
             connect_url=connect_url,
             api_key_present=True,
             proxy_country_code="custom",
             profile_id=profile_id,
-            raw={"custom_proxy": safe_custom_proxy},
+            raw=raw_meta,
         )
 
     def open_session(self, proxy: str | None = None, *, fresh_profile: bool = False) -> BrowserUseSession:

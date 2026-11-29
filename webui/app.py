@@ -100,6 +100,7 @@ def _compact_account_for_list(row: dict) -> dict:
         "id": row.get("id"),
         "email": row.get("email"),
         "has_access_token": bool(str(row.get("access_token") or "").strip()),
+        "has_session_cookies": bool(isinstance(row.get("session_cookies"), list) and len(row.get("session_cookies")) > 0),
         "totp_enabled": twofa_status == "active" and bool(row.get("totp_secret")),
         "twofa_status": twofa_status,
         "twofa_reactivate_available": twofa_status != "active",
@@ -690,6 +691,15 @@ def create_app(auth_code: str | None = None) -> Flask:
             snapshot = db.list_account_plan_check_statuses(**status_kwargs)
         snapshot["queue"] = plan_check_service.queue_settings()
         return jsonify(snapshot)
+
+    @app.post("/api/accounts/<int:acc_id>/cookie-browser-login")
+    def api_account_cookie_browser_login(acc_id: int):
+        """Mở trình duyệt theo cấu hình, nạp cookie đã lưu và mở ChatGPT để kiểm tra tài khoản."""
+        from core.cookie_browser_login import launch_cookie_browser_login
+
+        result = launch_cookie_browser_login(acc_id)
+        status = int(result.pop("status", 200 if result.get("ok") else 400))
+        return jsonify(result), status
 
     @app.post("/api/accounts/<int:acc_id>/twofa/reactivate")
     def api_account_twofa_reactivate(acc_id: int):

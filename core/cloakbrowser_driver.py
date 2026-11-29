@@ -716,7 +716,11 @@ def _build_cloak_locale_options(proxy_url: str | None = None) -> dict:
     return {k: v for k, v in out.items() if v}
 
 
-def build_cloak_driver(proxy: str | None = None) -> tuple[BrowserSeleniumDriver, CloakOpenResult]:
+def build_cloak_driver(
+    proxy: str | None = None,
+    *,
+    headless: bool | None = None,
+) -> tuple[BrowserSeleniumDriver, CloakOpenResult]:
     """启动 CloakBrowser 并返回 Selenium 风格 driver。
 
     proxy=None  时按 config.proxy.PROXY_POOL 随机抽取；
@@ -753,7 +757,7 @@ def build_cloak_driver(proxy: str | None = None) -> tuple[BrowserSeleniumDriver,
     # _build_cloak_locale_options() 显式传入，且 AUTO_BROWSER_LOCALE_FROM_IP=False 时
     # 不会按 GeoIP 改写浏览器语言或时区。
     opts = {
-        "headless": bool(getattr(_cfg, "CLOAK_HEADLESS", False)),
+        "headless": bool(getattr(_cfg, "CLOAK_HEADLESS", False)) if headless is None else bool(headless),
         "humanize": bool(getattr(_cfg, "CLOAK_HUMANIZE", True)),
         "geoip": bool(getattr(_cfg, "CLOAK_GEOIP", True)),
     }

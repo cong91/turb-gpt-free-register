@@ -42,8 +42,14 @@ def configured_browser_profile_provider() -> str:
     return resolve_browser_profile_provider(_configured_provider())
 
 
-def open_browser_profile(proxy: str | None = None) -> BrowserProfileSession:
+def open_browser_profile(
+    proxy: str | None = None,
+    *,
+    headless: bool | None = None,
+) -> BrowserProfileSession:
     """Open the configured browser provider through the canonical registry."""
     from core.browser_registry import open_registered_profile
 
+    if headless is not None:
+        return open_registered_profile(_configured_provider(), proxy=proxy, headless=headless)
     return open_registered_profile(_configured_provider(), proxy=proxy)

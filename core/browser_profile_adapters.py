@@ -25,7 +25,7 @@ def _delete_cloak(session: BrowserProfileSession) -> None:
     session.cleanup()
 
 
-def _open_roxy(proxy: str | None = None) -> BrowserProfileSession:
+def _open_roxy(proxy: str | None = None, *, headless: bool | None = None) -> BrowserProfileSession:
     from config import roxybrowser as driver_config
     from core.browser_selenium_adapter import (
         build_selenium_driver,
@@ -34,7 +34,11 @@ def _open_roxy(proxy: str | None = None) -> BrowserProfileSession:
     from core.roxybrowser_client import RoxyBrowserClient
 
     client = RoxyBrowserClient()
-    opened = client.open_profile(proxy=proxy)
+    opened = (
+        client.open_profile(proxy=proxy, headless=headless)
+        if headless is not None
+        else client.open_profile(proxy=proxy)
+    )
     driver = None
     try:
         driver = build_selenium_driver(opened)
@@ -67,12 +71,16 @@ def _open_roxy(proxy: str | None = None) -> BrowserProfileSession:
         raise
 
 
-def _open_cloak(proxy: str | None = None) -> BrowserProfileSession:
+def _open_cloak(proxy: str | None = None, *, headless: bool | None = None) -> BrowserProfileSession:
     from config import cloakbrowser as driver_config
     from core.browser_selenium_adapter import center_browser_window
     from core.cloakbrowser_driver import build_cloak_driver
 
-    driver, opened = build_cloak_driver(proxy=proxy)
+    driver, opened = (
+        build_cloak_driver(proxy=proxy, headless=headless)
+        if headless is not None
+        else build_cloak_driver(proxy=proxy)
+    )
     center_browser_window(driver)
     timeout = max(1, int(getattr(driver_config, "CLOAK_SELENIUM_TIMEOUT", 90) or 90))
     driver.set_page_load_timeout(timeout)
@@ -152,7 +160,8 @@ def _open_cloud_session(
     )
 
 
-def _open_browser_use(proxy: str | None = None) -> BrowserProfileSession:
+def _open_browser_use(proxy: str | None = None, *, headless: bool | None = None) -> BrowserProfileSession:
+    del headless
     from config import browser_use as browser_use_config
     from core.browser_use_client import BrowserUseClient
 
@@ -168,7 +177,8 @@ def _open_browser_use(proxy: str | None = None) -> BrowserProfileSession:
     )
 
 
-def _open_skyvern(proxy: str | None = None) -> BrowserProfileSession:
+def _open_skyvern(proxy: str | None = None, *, headless: bool | None = None) -> BrowserProfileSession:
+    del headless
     if proxy is not None:
         raise RuntimeError(
             "Skyvern Cloud hiện không hỗ trợ custom rotating proxy cho browser session; "

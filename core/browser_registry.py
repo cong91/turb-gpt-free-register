@@ -175,9 +175,17 @@ def run_registered_registration(
     return runner(**kwargs)
 
 
-def open_registered_profile(driver: object, *, proxy: str | None = None):
+def open_registered_profile(
+    driver: object,
+    *,
+    proxy: str | None = None,
+    headless: bool | None = None,
+):
     """Open a profile through the lifecycle opener stored in the registry."""
-    return resolve_profile_opener(driver)(proxy=proxy)
+    opener = resolve_profile_opener(driver)
+    if headless is not None:
+        return opener(proxy=proxy, headless=headless)
+    return opener(proxy=proxy)
 
 
 def unsupported_driver_message(driver: object) -> str:

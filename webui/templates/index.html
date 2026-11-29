@@ -4182,6 +4182,10 @@ function _twofaReactivateAction(r) {
   if (!r.twofa_reactivate_available) return '';
   return `<button type="button" class="good" data-account-twofa-reactivate="${esc(r.id)}" data-email="${esc(r.email || '')}" title="重新登录该账号并补做 2FA">Khôi phục 2FA</button>`;
 }
+function _cookieBrowserLoginAction(r) {
+  if (!r.has_session_cookies) return '';
+  return `<button type="button" class="primary" data-account-cookie-browser="${esc(r.id)}" data-email="${esc(r.email || '')}" title="Mở trình duyệt theo cấu hình hiện tại, nạp cookie đã lưu và mở ChatGPT để kiểm tra tài khoản / đổi 2FA, Email">Mở Cookie</button>`;
+}
 function _tokenCellV2(r) {
   const live = r.live_check_status || '';
   const liveErr = r.live_check_error || '';
@@ -4200,6 +4204,9 @@ function _tokenCellV2(r) {
 }
 function _accountsV2MoreMenu(r) {
   const parts = [
+    r.has_session_cookies
+      ? `<button type="button" data-account-cookie-browser="${esc(r.id)}" data-email="${esc(r.email || '')}" title="Mở trình duyệt theo cấu hình hiện tại, nạp cookie đã lưu và mở ChatGPT">Mở trình duyệt bằng Cookie</button>`
+      : `<button type="button" disabled title="Tài khoản này chưa có cookie đã lưu (hãy chạy kiểm tra sống/đăng nhập trước)">Mở trình duyệt bằng Cookie (Chưa có cookie)</button>`,
     `<button type="button" data-account-copy-secret="copy_line" data-account-id="${esc(r.id)}">复制整行</button>`,
     `<button type="button" data-account-note="${esc(r.id)}" title="设置/清空该账号备注">备注</button>`,
     `<button type="button" onclick="checkSelectedLive([Number('${esc(r.id)}')], this); return false;" title="重新登录该账号，成功则刷新最新 AT/accessToken">查活刷新AT</button>`,
@@ -4268,6 +4275,7 @@ function renderAccounts() {
       <td class="col-actions">
         <div class="acc-v2-actions">
           <button type="button" class="danger" data-account-delete="${esc(r.id)}" data-email="${esc(r.email)}">Xóa</button>
+          ${_cookieBrowserLoginAction(r)}
           ${_twofaReactivateAction(r)}
           <div class="acc-v2-more">
             <button type="button" class="acc-v2-more-btn" data-acc-more-toggle aria-haspopup="true" aria-expanded="false">Thêm</button>
@@ -4840,6 +4848,33 @@ async function onAccountsBodyClick(e) {
   const promotionBtn = e.target.closest('[data-account-pay153-promotion]');
   if (promotionBtn) {
     await applyPay153Promotion(Number(promotionBtn.dataset.accountPay153Promotion), promotionBtn);
+    return;
+  }
+
+  const cookieBrowserBtn = e.target.closest('[data-account-cookie-browser]');
+  if (cookieBrowserBtn) {
+    const id = Number(cookieBrowserBtn.dataset.accountCookieBrowser);
+    const email = cookieBrowserBtn.dataset.email || '';
+    const originalText = cookieBrowserBtn.textContent;
+    const rowBtns = Array.from(document.querySelectorAll(`[data-account-cookie-browser="${id}"]`));
+    rowBtns.forEach(btn => { btn.disabled = true; });
+    cookieBrowserBtn.textContent = 'Đang mở…';
+    try {
+      const result = await api(`/api/accounts/${encodeURIComponent(id)}/cookie-browser-login`, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({}),
+      });
+      showToast(result.message || `Đã mở trình duyệt bằng cookie cho ${email}`);
+      if (result.live_url) {
+        window.open(result.live_url, '_blank', 'noopener');
+      }
+    } catch (err) {
+      showToast('Mở trình duyệt bằng cookie thất bại: ' + err.message);
+    } finally {
+      rowBtns.forEach(btn => { btn.disabled = false; });
+      cookieBrowserBtn.textContent = originalText;
+    }
     return;
   }
 
