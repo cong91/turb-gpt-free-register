@@ -104,6 +104,10 @@ class _FakeCdpDriver:
         self.deleted_cookies = False
         self.quit_called = False
 
+    @property
+    def browser(self):
+        raise RuntimeError("Unable to find url to connect to from capabilities")
+
     def execute_cdp_cmd(self, cmd: str, params: dict):
         self.cdp_calls.append((cmd, params))
         if self.fail_batch and cmd == "Network.setCookies":
@@ -267,6 +271,47 @@ class CookieBrowserLoginServiceTests(unittest.TestCase):
             self.assertTrue(proxy_released.wait(timeout=2.0))
             self.assertTrue(driver.quit_called)
             self.assertTrue(len(driver.context.page.wait_calls) >= 1)
+
+    def test_launch_roxy_selenium_stays_alive_without_triggering_bidi_browser_property(self) -> None:
+        driver = _FakeCdpDriver()
+        cleaned_up = threading.Event()
+        proxy_released = threading.Event()
+        profile = BrowserProfileSession(
+            driver=driver,
+            provider="roxy",
+            timeout=90,
+            keep_open=False,
+            _cleanup=cleaned_up.set,
+        )
+
+        @contextmanager
+        def fake_proxy(*args, **kwargs):
+            try:
+                yield "socks5://127.0.0.1:25000", "nordvpn_wireguard"
+            finally:
+                proxy_released.set()
+
+        with (
+            patch.object(
+                cookie_browser_login.db,
+                "get_account",
+                return_value={"id": 1498, "email": "roxy@example.com", "session_cookies": _SAMPLE_COOKIES},
+            ),
+            patch.object(cookie_browser_login, "configured_browser_profile_provider", return_value="roxy"),
+            patch.object(cookie_browser_login, "preferred_account_proxy", side_effect=fake_proxy),
+            patch.object(cookie_browser_login, "open_browser_profile", return_value=profile),
+        ):
+            result = cookie_browser_login.launch_cookie_browser_login(1498, poll_interval=0.05)
+
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["provider"], "roxy")
+            self.assertFalse(cleaned_up.wait(timeout=0.15))
+            self.assertFalse(proxy_released.is_set())
+
+            driver.window_handles = []
+            self.assertTrue(cleaned_up.wait(timeout=2.0))
+            self.assertTrue(proxy_released.wait(timeout=2.0))
+            self.assertTrue(driver.quit_called)
 
     def test_startup_timeout_cancels_late_opening_browser(self) -> None:
         allow_open = threading.Event()

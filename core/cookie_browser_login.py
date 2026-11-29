@@ -55,10 +55,13 @@ def _is_browser_alive(profile: BrowserProfileSession) -> bool:
     if driver is None:
         return False
 
+    # Playwright adapters always expose `.context`. Never touch `.browser` on a
+    # Selenium WebDriver: Selenium 4 defines a BiDi `.browser` property that
+    # raises WebDriverException when attached via debuggerAddress without BiDi.
     context = getattr(driver, "context", None)
-    browser = getattr(driver, "browser", None)
-    if context is not None or browser is not None:
+    if context is not None:
         try:
+            browser = getattr(driver, "browser", None)
             is_connected = getattr(browser, "is_connected", None)
             if callable(is_connected) and not is_connected():
                 return False
